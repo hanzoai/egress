@@ -1210,3 +1210,103 @@ func TestWorkloadVerifierSupportsExtraOIDCIssuer(t *testing.T) {
 		t.Errorf("unexpected workload claims: %+v", wc)
 	}
 }
+
+// TestLoadPolicyFileSupportsUniverseSchema verifies LoadPolicyFile accepts the
+// camelCase cm/hanzo-egress-policy schema from hanzo-inc/universe#641,
+// compiles all routes fail-closed, matches wildcard repoId prefixes and
+// required workflowSha, and rejects allowRawKeyExport: true.
+func TestLoadPolicyFileSupportsUniverseSchema(t *testing.T) {
+	tmp := t.TempDir()
+	policyPath := filepath.Join(tmp, "egress-policy.yaml")
+	const universeYAML = `
+version: v1
+custodyPrincipal: hanzo-egress
+kmsBackend: hanzo.ai/kms
+auth:
+  issuer: https://hanzo.id
+  audience: hanzo-egress
+  acceptedTokenTypes: [oidc, spiffe]
+  staticClientSecretsAllowed: false
+routes:
+  - id: npm-publish
+    callerClaims:
+      repoId: hanzoai/*
+      workflowSha: required
+      environment: release-npm
+    target:
+      tlsHost: registry.npmjs.org
+      allowedPathPrefix: /@hanzo
+    secretRef:
+      kmsPath: /
+      env: prod
+      keys: [NPM_TOKEN]
+    allowRawKeyExport: false
+  - id: desktop-macos-notary
+    callerClaims:
+      repoId: hanzoai/desktop
+      workflowSha: required
+      environment: release-desktop
+    target:
+      tlsHost: appstoreconnect.apple.com
+      allowedPathPrefix: /notary/v2/
+    secretRef:
+      kmsPath: /desktop
+      env: prod
+      keys: [APPLE_API_KEY]
+    allowRawKeyExport: false
+`
+	if err := os.WriteFile(policyPath, []byte(universeYAML), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ps, err := LoadPolicyFile(policyPath)
+	if err != nil {
+		t.Fatalf("LoadPolicyFile(universe schema): %v", err)
+	}
+	cp, err := CompilePolicy(ps, NewSecretCache(newStore(nil), 30*time.Second))
+	if err != nil {
+		t.Fatalf("CompilePolicy(universe schema): %v", err)
+	}
+
+	npmRoute, ok := cp.Route("npm-publish")
+	if !ok {
+		t.Fatal("missing npm-publish route")
+	}
+	if npmRoute.Policy.TargetHost != "registry.npmjs.org" {
+		t.Fatalf("target_host = %q", npmRoute.Policy.TargetHost)
+	}
+	if len(npmRoute.Policy.SecretRefs) != 1 || npmRoute.Policy.SecretRefs[0] != "NPM_TOKEN" {
+		t.Fatalf("secret_refs = %v", npmRoute.Policy.SecretRefs)
+	}
+	// Matching claims (repoId prefix + non-empty workflowSha + environment) succeed.
+	validWC := WorkloadClaims{
+		Issuer:         issuer,
+		RepositoryID:   "hanzoai/ui",
+		JobWorkflowSHA: "deadbeef",
+		Environment:    "release-npm",
+	}
+	if _, _, err := npmRoute.Authorize(validWC, http.MethodPut, "/@hanzo/ui"); err != nil {
+		t.Fatalf("valid universe claims denied: %v", err)
+	}
+	// Missing workflowSha must fail closed.
+	noSHA := validWC
+	noSHA.JobWorkflowSHA = ""
+	if _, _, err := npmRoute.Authorize(noSHA, http.MethodPut, "/@hanzo/ui"); err == nil {
+		t.Fatal("missing workflowSha was allowed")
+	}
+	// Wrong org prefix must fail closed.
+	wrongOrg := validWC
+	wrongOrg.RepositoryID = "evil/ui"
+	if _, _, err := npmRoute.Authorize(wrongOrg, http.MethodPut, "/@hanzo/ui"); err == nil {
+		t.Fatal("wrong repoId prefix was allowed")
+	}
+
+	// allowRawKeyExport: true must be refused fail-closed.
+	badPath := filepath.Join(tmp, "bad-policy.yaml")
+	badYAML := strings.Replace(universeYAML, "allowRawKeyExport: false", "allowRawKeyExport: true", 1)
+	if err := os.WriteFile(badPath, []byte(badYAML), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadPolicyFile(badPath); err == nil {
+		t.Fatal("allowRawKeyExport: true was not rejected")
+	}
+}

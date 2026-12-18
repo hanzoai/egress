@@ -59,6 +59,9 @@ type Config struct {
 	// there by the validated principal.
 	KMSOrg string
 
+	// KMSEnv is the KMS environment slug (default "prod").
+	KMSEnv string
+
 	// KMSPath is this service's own identity path, the name its signing key is
 	// derived at and the name KMS authorizes.
 	KMSPath string
@@ -160,6 +163,7 @@ func (c *Config) Flags(fs *flag.FlagSet) {
 	fs.StringVar(&c.Audience, "audience", env("EGRESS_AUDIENCE", ""), "audience a token must carry")
 	fs.StringVar(&c.KMS, "kms", env("EGRESS_KMS", ""), "KMS endpoint, zap://host:port")
 	fs.StringVar(&c.KMSOrg, "kms-org", env("EGRESS_KMS_ORG", "hanzo"), "KMS tenant holding the custody tree")
+	fs.StringVar(&c.KMSEnv, "kms-env", env("EGRESS_KMS_ENV", "prod"), "KMS environment slug")
 	fs.StringVar(&c.KMSPath, "kms-path", env("EGRESS_KMS_PATH", "hanzo/egress"), "this service's identity path")
 	fs.StringVar(&c.Recipient, "recipient", env("EGRESS_RECIPIENT", ""), "this host's public sealing key, age1pq1...")
 	fs.StringVar(&c.IAM, "iam", env("EGRESS_IAM", ""), "IAM endpoint for the http transport")

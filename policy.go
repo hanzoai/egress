@@ -61,13 +61,16 @@ type ClaimMatcher struct {
 	Audiences          []string `json:"audiences,omitempty" yaml:"audiences,omitempty"`
 	Subjects           []string `json:"subjects,omitempty" yaml:"subjects,omitempty"`
 	SubjectPrefixes    []string `json:"subject_prefixes,omitempty" yaml:"subject_prefixes,omitempty"`
-	Orgs               []string `json:"orgs,omitempty" yaml:"orgs,omitempty"`
-	ServiceAccounts    []string `json:"service_accounts,omitempty" yaml:"service_accounts,omitempty"`
-	RepositoryIDs      []string `json:"repository_ids,omitempty" yaml:"repository_ids,omitempty"`
-	RepositoryOwnerIDs []string `json:"repository_owner_ids,omitempty" yaml:"repository_owner_ids,omitempty"`
-	JobWorkflowRefs    []string `json:"job_workflow_refs,omitempty" yaml:"job_workflow_refs,omitempty"`
-	JobWorkflowSHAs    []string `json:"job_workflow_shas,omitempty" yaml:"job_workflow_shas,omitempty"`
-	Refs               []string `json:"refs,omitempty" yaml:"refs,omitempty"`
+	Orgs                 []string `json:"orgs,omitempty" yaml:"orgs,omitempty"`
+	Azps                 []string `json:"azps,omitempty" yaml:"azps,omitempty"`
+	ServiceAccounts      []string `json:"service_accounts,omitempty" yaml:"service_accounts,omitempty"`
+	RepositoryIDs        []string `json:"repository_ids,omitempty" yaml:"repository_ids,omitempty"`
+	RepositoryIDPrefixes []string `json:"repository_id_prefixes,omitempty" yaml:"repository_id_prefixes,omitempty"`
+	RepositoryOwnerIDs   []string `json:"repository_owner_ids,omitempty" yaml:"repository_owner_ids,omitempty"`
+	JobWorkflowRefs      []string `json:"job_workflow_refs,omitempty" yaml:"job_workflow_refs,omitempty"`
+	JobWorkflowSHAs      []string `json:"job_workflow_shas,omitempty" yaml:"job_workflow_shas,omitempty"`
+	RequireWorkflowSHA   bool     `json:"require_workflow_sha,omitempty" yaml:"require_workflow_sha,omitempty"`
+	Refs                 []string `json:"refs,omitempty" yaml:"refs,omitempty"`
 	RefPrefixes        []string `json:"ref_prefixes,omitempty" yaml:"ref_prefixes,omitempty"`
 	Environments       []string `json:"environments,omitempty" yaml:"environments,omitempty"`
 	EventNames         []string `json:"event_names,omitempty" yaml:"event_names,omitempty"`
@@ -81,11 +84,14 @@ func (m ClaimMatcher) isEmpty() bool {
 		len(m.Subjects) == 0 &&
 		len(m.SubjectPrefixes) == 0 &&
 		len(m.Orgs) == 0 &&
+		len(m.Azps) == 0 &&
 		len(m.ServiceAccounts) == 0 &&
 		len(m.RepositoryIDs) == 0 &&
+		len(m.RepositoryIDPrefixes) == 0 &&
 		len(m.RepositoryOwnerIDs) == 0 &&
 		len(m.JobWorkflowRefs) == 0 &&
 		len(m.JobWorkflowSHAs) == 0 &&
+		!m.RequireWorkflowSHA &&
 		len(m.Refs) == 0 &&
 		len(m.RefPrefixes) == 0 &&
 		len(m.Environments) == 0 &&
@@ -115,10 +121,16 @@ func (m ClaimMatcher) Match(wc WorkloadClaims) bool {
 	if len(m.Orgs) > 0 && !slices.Contains(m.Orgs, wc.Tenant()) {
 		return false
 	}
+	if len(m.Azps) > 0 && !slices.Contains(m.Azps, wc.Azp) {
+		return false
+	}
 	if len(m.ServiceAccounts) > 0 && !slices.Contains(m.ServiceAccounts, wc.ServiceAccount) {
 		return false
 	}
 	if len(m.RepositoryIDs) > 0 && !slices.Contains(m.RepositoryIDs, wc.RepositoryID) {
+		return false
+	}
+	if len(m.RepositoryIDPrefixes) > 0 && !hasAnyPrefix(wc.RepositoryID, m.RepositoryIDPrefixes) {
 		return false
 	}
 	if len(m.RepositoryOwnerIDs) > 0 && !slices.Contains(m.RepositoryOwnerIDs, wc.RepositoryOwnerID) {
@@ -128,6 +140,9 @@ func (m ClaimMatcher) Match(wc WorkloadClaims) bool {
 		return false
 	}
 	if len(m.JobWorkflowSHAs) > 0 && !slices.Contains(m.JobWorkflowSHAs, wc.JobWorkflowSHA) {
+		return false
+	}
+	if m.RequireWorkflowSHA && strings.TrimSpace(wc.JobWorkflowSHA) == "" {
 		return false
 	}
 	if len(m.Refs) > 0 && !slices.Contains(m.Refs, wc.Ref) {
@@ -205,7 +220,49 @@ type CompiledPolicy struct {
 	routes map[string]*CompiledRoute
 }
 
-// LoadPolicyFile reads a declarative YAML or JSON PolicySet from disk.
+// universePolicyDoc supports the declarative cm/hanzo-egress-policy schema
+// (hanzo-inc/universe#641) alongside native PolicySet routes.
+type universePolicyDoc struct {
+	Routes []universeRoute `yaml:"routes" json:"routes"`
+}
+
+type universeRoute struct {
+	ID                string                `yaml:"id" json:"id"`
+	TargetHost        string                `yaml:"target_host" json:"target_host"`
+	CallerClaims      *universeCallerClaims `yaml:"callerClaims" json:"callerClaims"`
+	Target            *universeRouteTarget  `yaml:"target" json:"target"`
+	SecretRef         *universeSecretRef    `yaml:"secretRef" json:"secretRef"`
+	AllowRawKeyExport *bool                 `yaml:"allowRawKeyExport" json:"allowRawKeyExport"`
+	InjectHeader      string                `yaml:"injectHeader" json:"injectHeader"`
+	InjectFormat      string                `yaml:"injectFormat" json:"injectFormat"`
+	ForwardHeaders    []string              `yaml:"forwardHeaders" json:"forwardHeaders"`
+}
+
+type universeCallerClaims struct {
+	RepoID         string `yaml:"repoId" json:"repoId"`
+	WorkflowSHA    string `yaml:"workflowSha" json:"workflowSha"`
+	Environment    string `yaml:"environment" json:"environment"`
+	ServiceAccount string `yaml:"serviceAccount" json:"serviceAccount"`
+	Org            string `yaml:"org" json:"org"`
+	Subject        string `yaml:"subject" json:"subject"`
+	Azp            string `yaml:"azp" json:"azp"`
+}
+
+type universeRouteTarget struct {
+	TLSHost           string   `yaml:"tlsHost" json:"tlsHost"`
+	AllowedPathPrefix string   `yaml:"allowedPathPrefix" json:"allowedPathPrefix"`
+	AllowedMethods    []string `yaml:"allowedMethods" json:"allowedMethods"`
+}
+
+type universeSecretRef struct {
+	KMSPath string   `yaml:"kmsPath" json:"kmsPath"`
+	Env     string   `yaml:"env" json:"env"`
+	Keys    []string `yaml:"keys" json:"keys"`
+}
+
+// LoadPolicyFile reads a declarative YAML or JSON PolicySet from disk,
+// supporting both the native PolicySet schema and the universe
+// cm/hanzo-egress-policy (egress-policy.yaml) schema.
 func LoadPolicyFile(filePath string) (*PolicySet, error) {
 	raw, err := os.ReadFile(filePath)
 	if err != nil {
@@ -214,6 +271,103 @@ func LoadPolicyFile(filePath string) (*PolicySet, error) {
 	var ps PolicySet
 	if err := yaml.Unmarshal(raw, &ps); err != nil {
 		return nil, fmt.Errorf("egress: parse policy %s: %w", filePath, err)
+	}
+	var udoc universePolicyDoc
+	if err := yaml.Unmarshal(raw, &udoc); err != nil {
+		return nil, fmt.Errorf("egress: parse universe policy %s: %w", filePath, err)
+	}
+	templates := DefaultRouteTemplates()
+	for i := range ps.Routes {
+		if i >= len(udoc.Routes) {
+			break
+		}
+		ur := udoc.Routes[i]
+		// Only normalize entries authored in the universe camelCase schema.
+		if ps.Routes[i].TargetHost != "" || ur.Target == nil {
+			continue
+		}
+		if ur.AllowRawKeyExport != nil && *ur.AllowRawKeyExport {
+			return nil, fmt.Errorf("%w: route[%d] (%q): allowRawKeyExport must be false", ErrPolicyMalformed, i, ur.ID)
+		}
+		rp := &ps.Routes[i]
+		rp.TargetHost = strings.TrimSpace(ur.Target.TLSHost)
+		if p := strings.TrimSpace(ur.Target.AllowedPathPrefix); p != "" && len(rp.AllowedPathPrefixes) == 0 {
+			rp.AllowedPathPrefixes = []string{p}
+		}
+		if len(rp.AllowedMethods) == 0 {
+			if len(ur.Target.AllowedMethods) > 0 {
+				rp.AllowedMethods = ur.Target.AllowedMethods
+			} else {
+				rp.AllowedMethods = []string{http.MethodGet, http.MethodPost, http.MethodPut, http.MethodPatch, http.MethodDelete}
+			}
+		}
+		if ur.CallerClaims != nil && len(rp.Matchers) == 0 {
+			var cm ClaimMatcher
+			if repo := strings.TrimSpace(ur.CallerClaims.RepoID); repo != "" {
+				if prefix, ok := strings.CutSuffix(repo, "*"); ok && strings.HasSuffix(prefix, "/") {
+					cm.RepositoryIDPrefixes = []string{prefix}
+				} else {
+					cm.RepositoryIDs = []string{repo}
+				}
+			}
+			if sha := strings.TrimSpace(ur.CallerClaims.WorkflowSHA); sha != "" {
+				if strings.EqualFold(sha, "required") {
+					cm.RequireWorkflowSHA = true
+				} else {
+					cm.JobWorkflowSHAs = []string{sha}
+				}
+			}
+			if env := strings.TrimSpace(ur.CallerClaims.Environment); env != "" {
+				cm.Environments = []string{env}
+			}
+			if sa := strings.TrimSpace(ur.CallerClaims.ServiceAccount); sa != "" {
+				cm.ServiceAccounts = []string{sa}
+			}
+			if org := strings.TrimSpace(ur.CallerClaims.Org); org != "" {
+				cm.Orgs = []string{org}
+			}
+			if sub := strings.TrimSpace(ur.CallerClaims.Subject); sub != "" {
+				cm.Subjects = []string{sub}
+			}
+			if azp := strings.TrimSpace(ur.CallerClaims.Azp); azp != "" {
+				cm.Azps = []string{azp}
+			}
+			rp.Matchers = []ClaimMatcher{cm}
+		}
+		if ur.SecretRef != nil && len(rp.SecretRefs) == 0 {
+			base := strings.Trim(strings.TrimSpace(ur.SecretRef.KMSPath), "/")
+			for _, k := range ur.SecretRef.Keys {
+				k = strings.TrimSpace(k)
+				if k == "" {
+					continue
+				}
+				if base == "" {
+					rp.SecretRefs = append(rp.SecretRefs, k)
+				} else {
+					rp.SecretRefs = append(rp.SecretRefs, base+"/"+k)
+				}
+			}
+		}
+		if rp.InjectHeader == "" && ur.InjectHeader != "" {
+			rp.InjectHeader = ur.InjectHeader
+		}
+		if rp.InjectFormat == "" && ur.InjectFormat != "" {
+			rp.InjectFormat = ur.InjectFormat
+		}
+		if len(rp.ForwardHeaders) == 0 && len(ur.ForwardHeaders) > 0 {
+			rp.ForwardHeaders = ur.ForwardHeaders
+		}
+		if tmpl, ok := templates[rp.ID]; ok {
+			if rp.InjectHeader == "" {
+				rp.InjectHeader = tmpl.InjectHeader
+			}
+			if rp.InjectFormat == "" {
+				rp.InjectFormat = tmpl.InjectFormat
+			}
+			if len(rp.ForwardHeaders) == 0 {
+				rp.ForwardHeaders = tmpl.ForwardHeaders
+			}
+		}
 	}
 	return &ps, nil
 }

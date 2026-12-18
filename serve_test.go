@@ -325,3 +325,25 @@ func TestTheInFlightCallCeilingBoundsAbandonedGoroutines(t *testing.T) {
 		t.Fatalf("call did not succeed after a slot freed: %s", body)
 	}
 }
+
+func TestOperationalHealthzAndReadyzEndpoints(t *testing.T) {
+	s, _ := serving(t, newStore(nil), 100)
+
+	for _, path := range []string{"/healthz", "/readyz"} {
+		code, body := ask(t, s, http.MethodGet, path, "", nil)
+		if code != http.StatusOK {
+			t.Fatalf("GET %s = %d, want 200; body=%s", path, code, body)
+		}
+		if !strings.Contains(body, `"status":"ok"`) {
+			t.Fatalf("GET %s unexpected body: %s", path, body)
+		}
+	}
+
+	// Non-GET or traversal smuggling toward /healthz must NEVER return 200.
+	if code, body := ask(t, s, http.MethodPost, "/healthz", "", nil); code == http.StatusOK {
+		t.Fatalf("POST /healthz unexpectedly succeeded: %d %s", code, body)
+	}
+	if code, body := ask(t, s, http.MethodGet, "/v1/route/foo/../../healthz", "", nil); code == http.StatusOK {
+		t.Fatalf("traversal to /healthz unexpectedly succeeded: %d %s", code, body)
+	}
+}

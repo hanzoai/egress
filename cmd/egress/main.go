@@ -51,7 +51,8 @@ func main() {
 	defer func() { _ = server.Close() }()
 	log.Info("serving", "listen", cfg.Listen, "http_listen", cfg.HTTPListen,
 		"pq_tls", cfg.TLSCert != "", "pq_mtls", cfg.TLSCA != "",
-		"issuer", cfg.Issuer, "kms", cfg.KMS,
+		"issuer", cfg.Issuer, "kms", cfg.KMS, "kms_env", cfg.KMSEnv,
+		"policy_routes", server.RouteCount(),
 		"memory", "locked", "memory_encryption", egress.MemoryEncryption())
 	if err := server.Listen(); err != nil {
 		log.Error("stopped", "error", err.Error())
