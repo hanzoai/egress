@@ -53,3 +53,20 @@ func TestTheIdentityKeepsItsKeyPastTheFirstSignature(t *testing.T) {
 		t.Fatalf("the second signature does not verify — the identity lost its key after the first: %v", err)
 	}
 }
+
+func TestKMSRelativePathStripsOwnOrgPrefixOnly(t *testing.T) {
+	cases := []struct {
+		path, org, want string
+	}{
+		{"orgs/hanzo/cloud/openrouter", "hanzo", "cloud/openrouter"},
+		{"orgs/hanzo/apps/hanzo-zen/connectors/openrouter", "hanzo", "apps/hanzo-zen/connectors/openrouter"},
+		{"cloud/openrouter", "hanzo", "cloud/openrouter"},
+		{"orgs/other/cloud/openrouter", "hanzo", "orgs/other/cloud/openrouter"},
+		{"orgs/hanzo/cloud/openrouter", "", "orgs/hanzo/cloud/openrouter"},
+	}
+	for _, tc := range cases {
+		if got := kmsRelativePath(tc.path, tc.org); got != tc.want {
+			t.Errorf("kmsRelativePath(%q, %q) = %q, want %q", tc.path, tc.org, got, tc.want)
+		}
+	}
+}
