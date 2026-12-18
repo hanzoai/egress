@@ -42,6 +42,7 @@ type envelope struct {
 	in       Secrets
 	to       string // the recipient. Public: it seals and cannot open.
 	identity string // this host's identity. It opens, and lives only here, in memory.
+	org      string // optional KMS org slug so relative policy refs ("cloud/openrouter") match org-qualified AAD ("orgs/hanzo/cloud/openrouter").
 }
 
 // sealEnv is the environment component of a sealed credential's coordinate.
@@ -61,6 +62,10 @@ var ErrNotSealed = errors.New("egress: the stored value is not sealed to this se
 // needs them — a service that cannot open its own credentials should fail while
 // it is starting, not on a customer's request.
 func Envelope(in Secrets, recipient, identity string) (Secrets, error) {
+	return envelopeForOrg(in, recipient, identity, "")
+}
+
+func envelopeForOrg(in Secrets, recipient, identity, org string) (Secrets, error) {
 	if in == nil {
 		return nil, errors.New("egress: no store to seal into")
 	}
@@ -71,7 +76,7 @@ func Envelope(in Secrets, recipient, identity string) (Secrets, error) {
 	// not two halves of one key are indistinguishable from a working
 	// configuration until the first credential fails to open, which is a
 	// customer's request and an unreadable error. One round trip here answers it.
-	e := &envelope{in: in, to: recipient, identity: identity}
+	e := &envelope{in: in, to: recipient, identity: identity, org: org}
 	sec, err := kms.SealTo(recipient, "egress", "self", sealEnv, []byte("self"))
 	if err != nil {
 		return nil, fmt.Errorf("egress: recipient: %w", err)
@@ -100,7 +105,8 @@ func (e *envelope) GetSecret(ctx context.Context, ref string) ([]byte, error) {
 	// binding into a boundary: a credential is spendable only at the reference
 	// it was sealed for.
 	path, name := split(ref)
-	if sec.Path != path || sec.Name != name || sec.Env != sealEnv {
+	pathMatch := sec.Path == path || (e.org != "" && sec.Path == "orgs/"+e.org+"/"+path)
+	if !pathMatch || sec.Name != name || sec.Env != sealEnv {
 		return nil, fmt.Errorf("egress: the record at %s was sealed for %s/%s@%s", ref, sec.Path, sec.Name, sec.Env)
 	}
 	return kms.OpenWith(e.identity, &sec)

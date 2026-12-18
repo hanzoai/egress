@@ -17,7 +17,8 @@ import (
 // network instead. The shape is identical on purpose — the code above this line
 // cannot tell the difference, and a test supplies a store of its own.
 type vault struct {
-	to *kmsclient.Client
+	to  *kmsclient.Client
+	org string
 }
 
 // Vault opens the credential store named by cfg, signing every call with an
@@ -80,7 +81,7 @@ func Vault(cfg Config) (Secrets, func(), error) {
 		identity.Wipe()
 		return nil, nil, fmt.Errorf("egress: %w", err)
 	}
-	held, err := Envelope(&vault{to: to}, cfg.Recipient, me)
+	held, err := envelopeForOrg(&vault{to: to, org: cfg.KMSOrg}, cfg.Recipient, me, cfg.KMSOrg)
 	if err != nil {
 		_ = to.Close()
 		identity.Wipe()
@@ -136,7 +137,7 @@ func sealed(name string) (string, error) {
 // GetSecret reads one credential by reference.
 func (v *vault) GetSecret(ctx context.Context, ref string) ([]byte, error) {
 	path, name := split(ref)
-	value, err := v.to.Get(ctx, path, name)
+	value, err := v.to.Get(ctx, kmsRelativePath(path, v.org), name)
 	if err != nil {
 		return nil, err
 	}
@@ -146,7 +147,24 @@ func (v *vault) GetSecret(ctx context.Context, ref string) ([]byte, error) {
 // PutSecret seals one credential at a reference.
 func (v *vault) PutSecret(ctx context.Context, ref string, value []byte) error {
 	path, name := split(ref)
-	return v.to.Put(ctx, path, name, string(value))
+	return v.to.Put(ctx, kmsRelativePath(path, v.org), name, string(value))
+}
+
+// kmsRelativePath strips the redundant "orgs/<org>/" prefix when dialing Hanzo
+// KMS over HTTP/ZAP because KMS already roots every credential under
+// /orgs/<org> from the authenticated token and refuses writes carrying a
+// duplicate /orgs/<org> prefix. Paths belonging to any other org are never
+// stripped.
+func kmsRelativePath(path, org string) string {
+	org = strings.TrimSpace(org)
+	if org == "" {
+		return path
+	}
+	prefix := "orgs/" + org + "/"
+	if strings.HasPrefix(path, prefix) {
+		return strings.TrimPrefix(path, prefix)
+	}
+	return path
 }
 
 // split separates a flat reference into the path it lives under and the name it
