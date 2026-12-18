@@ -191,7 +191,13 @@ func New(cfg Config, store Secrets, log *slog.Logger) (*Server, error) {
 	// carrying no token reached a per-route-gated op and was answered. Ahead of
 	// every route, the gate covers the projections too, because they are routes
 	// like any other and they are added after it.
-	s.app.Use(middleware.Recover(), middleware.RequestID(), zip.Handler(s.gate), zip.Handler(s.limit))
+	// Operational liveness/readiness probes (unauthenticated, zero state/secrets)
+	// live strictly on raw GET /healthz and GET /readyz before the auth gate.
+	// Every /v1/* route and typed-op projection is registered AFTER s.gate.
+	s.app.Use(middleware.Recover(), middleware.RequestID())
+	s.app.Raw(http.MethodGet, "/healthz", s.healthz)
+	s.app.Raw(http.MethodGet, "/readyz", s.healthz)
+	s.app.Use(zip.Handler(s.gate), zip.Handler(s.limit))
 
 	s.app.Raw("POST", "/v1/call", s.call)
 	s.app.Raw("POST", "/v1/relay", s.relay)
@@ -274,6 +280,26 @@ func (s *Server) SetPolicy(ps *PolicySet) error {
 	}
 	s.policy = compiled
 	return nil
+}
+
+// RouteCount returns the number of compiled declarative policy routes.
+func (s *Server) RouteCount() int {
+	if s.policy == nil {
+		return 0
+	}
+	return len(s.policy.routes)
+}
+
+// healthz answers unauthenticated operational liveness/readiness probes with
+// zero state, version, configuration, or secret details. Raw unnormalized path
+// verification prevents traversal tricks like /v1/route/foo/../../healthz from
+// reaching this handler.
+func (s *Server) healthz(c *zip.Ctx) error {
+	rawOrig := rawRequestPath(c)
+	if rawOrig != "/healthz" && rawOrig != "/readyz" {
+		return zip.ErrUnauthorized("not identified")
+	}
+	return c.JSON(http.StatusOK, map[string]string{"status": "ok"})
 }
 
 // gate is the only entry point. A caller that cannot be identified is refused before

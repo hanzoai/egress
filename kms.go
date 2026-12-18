@@ -36,7 +36,11 @@ func Vault(cfg Config) (Secrets, func(), error) {
 	// This process runs off the cluster, where the ZAP port is not carried by
 	// the public edge — so https is the reachable one from here, and zap:// is
 	// for a caller inside.
-	store := kmsclient.Config{Endpoint: cfg.KMS, Org: cfg.KMSOrg}
+	kmsEnv := strings.TrimSpace(cfg.KMSEnv)
+	if kmsEnv == "" {
+		kmsEnv = "prod"
+	}
+	store := kmsclient.Config{Endpoint: cfg.KMS, Org: cfg.KMSOrg, Env: kmsEnv}
 
 	var identity *kmsclient.Identity
 	if overZAP(cfg.KMS) {
