@@ -18,7 +18,7 @@ import (
 	"time"
 
 	"github.com/valyala/fasthttp"
-	zap "github.com/zap-proto/http"
+	zap "zap-proto.io/http"
 )
 
 // Fetch is one request to spend a cloud credential upstream.

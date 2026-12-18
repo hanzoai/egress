@@ -31,7 +31,7 @@ import (
 	"errors"
 	"fmt"
 
-	kms "github.com/luxfi/kms/pkg/store"
+	kms "lux.network/kms/pkg/store"
 )
 
 // envelope is the credential store with the sealing key in front of it. It is a

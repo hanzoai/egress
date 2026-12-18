@@ -14,7 +14,7 @@ import (
 
 	"github.com/hanzoai/egress/spend"
 	"github.com/hanzoai/jwt"
-	"github.com/zap-proto/zip"
+	"zap-proto.io/zip"
 )
 
 // syncBuf is a concurrency-safe buffer for capturing structured audit logs under -race.

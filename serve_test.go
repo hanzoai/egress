@@ -15,7 +15,7 @@ import (
 	"time"
 
 	"github.com/hanzoai/jwt"
-	"github.com/zap-proto/zip"
+	"zap-proto.io/zip"
 )
 
 // serving builds the whole service over a store a test controls, with a real

@@ -5,8 +5,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/hanzoai/kms/sdk/go/kmsclient"
-	"github.com/luxfi/keys"
+	"hanzo.ai/kms/sdk/go/kmsclient"
+	"lux.network/keys"
 )
 
 // TestTheIdentityKeepsItsKeyPastTheFirstSignature pins the property every

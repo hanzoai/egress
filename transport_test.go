@@ -9,8 +9,8 @@ import (
 	"time"
 
 	"github.com/valyala/fasthttp"
-	zaphttp "github.com/zap-proto/http"
-	"github.com/zap-proto/zip"
+	zaphttp "zap-proto.io/http"
+	"zap-proto.io/zip"
 )
 
 // TestTheProjectedSurfaceIsGatedToo is the regression this service exists to

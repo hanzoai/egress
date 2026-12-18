@@ -11,7 +11,7 @@ import (
 	"net/url"
 
 	"github.com/hanzoai/egress/spend"
-	"github.com/zap-proto/zip"
+	"zap-proto.io/zip"
 	"strings"
 	"time"
 )

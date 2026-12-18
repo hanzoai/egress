@@ -12,8 +12,8 @@ import (
 	"sync"
 	"time"
 
-	"github.com/hanzoai/ai/model"
-	"github.com/zap-proto/zip/middleware"
+	"hanzo.ai/ai/model"
+	"zap-proto.io/zip/middleware"
 )
 
 // Call is one request to spend a credential upstream.
@@ -181,11 +181,19 @@ func (s *Server) spend(ctx context.Context, p Principal, in *Call, w *frames) (M
 		return Meter{}, err
 	}
 
-	dialect, err := model.GetModelProvider(
-		in.Provider, in.Model, "", key, "",
-		in.Temperature, in.TopP, in.TopK, in.FrequencyPenalty, in.PresencePenalty,
-		s.cfg.URLs[provider], "", "", 0, 0, "USD", in.Thinking,
-	)
+	dialect, err := model.Open(model.Spec{
+		Upstream:    model.Upstream(in.Provider),
+		Model:       in.Model,
+		Secret:      key,
+		Temperature: in.Temperature,
+		TopP:        in.TopP,
+		TopK:        in.TopK,
+		Frequency:   in.FrequencyPenalty,
+		Presence:    in.PresencePenalty,
+		URL:         s.cfg.URLs[provider],
+		Currency:    "USD",
+		Thinking:    in.Thinking,
+	})
 	if err != nil {
 		breaker.Report(err, 0)
 		return Meter{}, scrub(err, key)

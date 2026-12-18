@@ -8,7 +8,7 @@ import (
 	"sync"
 	"testing"
 
-	kms "github.com/luxfi/kms/pkg/store"
+	kms "lux.network/kms/pkg/store"
 )
 
 const sealedRef = "orgs/acme/users/u-7/connectors/openai/default"

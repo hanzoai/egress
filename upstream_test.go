@@ -8,8 +8,8 @@ import (
 	"sync/atomic"
 	"testing"
 
-	"github.com/hanzoai/ai/model"
-	"github.com/hanzoai/ai/proxy"
+	"hanzo.ai/ai/model"
+	"hanzo.ai/ai/proxy"
 )
 
 // TestAPanickingDialectIsOneRefusedCall pins the goroutine. A dialect runs on

@@ -11,7 +11,7 @@ import (
 	"sync"
 	"testing"
 
-	kms "github.com/hanzoai/kms/sdk/go"
+	kms "hanzo.ai/kms/sdk/go"
 )
 
 // store is a credential store a test controls completely. The seam is the same

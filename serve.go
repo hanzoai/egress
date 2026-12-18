@@ -10,9 +10,9 @@ import (
 	"sync"
 	"time"
 
-	"github.com/hanzoai/ai/proxy"
-	"github.com/zap-proto/zip"
-	"github.com/zap-proto/zip/middleware"
+	"hanzo.ai/ai/proxy"
+	"zap-proto.io/zip"
+	"zap-proto.io/zip/middleware"
 )
 
 // Server is the running service. It holds no credential and no session; every
@@ -122,14 +122,14 @@ func New(cfg Config, store Secrets, log *slog.Logger) (*Server, error) {
 	// like any other and they are added after it.
 	s.app.Use(middleware.Recover(), middleware.RequestID(), zip.Handler(s.gate), zip.Handler(s.limit))
 
-	s.app.Post("/v1/call", s.call)
-	zip.Post(s.app, "/v1/enroll", s.enroll,
+	s.app.Raw("POST", "/v1/call", s.call)
+	s.app.Post("/v1/enroll", s.enroll,
 		zip.WithOperationID("egress_enroll"),
 		zip.WithSummary("Seal a customer's own provider key. It is never readable again."))
-	zip.Post(s.app, "/v1/fetch", s.fetch,
+	s.app.Post("/v1/fetch", s.fetch,
 		zip.WithOperationID("egress_fetch"),
 		zip.WithSummary("Make one cloud API call. The credential stays here."))
-	zip.Get(s.app, "/v1/health", s.health,
+	s.app.Get("/v1/health", s.health,
 		zip.WithOperationID("egress_health"),
 		zip.WithSummary("Report whether this replica is serving"))
 	return s, nil

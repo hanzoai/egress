@@ -8,7 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 
-	"github.com/hanzoai/kms/sdk/go/kmsclient"
+	"hanzo.ai/kms/sdk/go/kmsclient"
 )
 
 // vault is KMS behind the Secrets seam. hanzoai/ai holds the same seam over an

@@ -6,8 +6,8 @@ import (
 	"fmt"
 	"strings"
 
-	kms "github.com/hanzoai/kms/sdk/go"
-	"github.com/luxfi/kms/pkg/zapclient"
+	kms "hanzo.ai/kms/sdk/go"
+	"lux.network/kms/pkg/zapclient"
 )
 
 // Secrets is where credentials are kept. It is the same read/write pair

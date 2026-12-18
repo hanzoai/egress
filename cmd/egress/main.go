@@ -13,7 +13,7 @@ import (
 	"os"
 
 	"github.com/hanzoai/egress"
-	kms "github.com/luxfi/kms/pkg/store"
+	kms "lux.network/kms/pkg/store"
 )
 
 func main() {
