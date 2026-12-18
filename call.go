@@ -98,7 +98,9 @@ const (
 var defaultDestinations = map[string]string{
 	"openai":       "api.openai.com",
 	"openrouter":   "openrouter.ai",
+	"anthropic":    "api.anthropic.com",
 	"claude":       "api.anthropic.com",
+	"nvidia":       "integrate.api.nvidia.com",
 	"fireworks":    "api.fireworks.ai",
 	"digitalocean": "inference.do-ai.run",
 }
@@ -181,7 +183,7 @@ func (s *Server) spend(ctx context.Context, p Principal, in *Call, w *frames) (M
 		return Meter{}, err
 	}
 
-	dialect, err := model.Open(model.Spec{
+	spec := model.Spec{
 		Upstream:    model.Upstream(in.Provider),
 		Model:       in.Model,
 		Secret:      key,
@@ -193,7 +195,16 @@ func (s *Server) spend(ctx context.Context, p Principal, in *Call, w *frames) (M
 		URL:         s.cfg.URLs[provider],
 		Currency:    "USD",
 		Thinking:    in.Thinking,
-	})
+	}
+	dialect, err := model.Open(spec)
+	if err == nil && dialect == nil && provider == "nvidia" {
+		spec.Upstream = model.Local
+		spec.Compatible = "openai"
+		if spec.URL == "" {
+			spec.URL = "https://integrate.api.nvidia.com/v1"
+		}
+		dialect, err = model.Open(spec)
+	}
 	if err != nil {
 		breaker.Report(err, 0)
 		return Meter{}, scrub(err, key)

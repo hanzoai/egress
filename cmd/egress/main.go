@@ -48,7 +48,9 @@ func main() {
 		log.Error("cannot serve", "error", err.Error())
 		os.Exit(1)
 	}
-	log.Info("serving", "listen", cfg.Listen, "issuer", cfg.Issuer, "kms", cfg.KMS,
+	log.Info("serving", "listen", cfg.Listen, "http_listen", cfg.HTTPListen,
+		"pq_tls", cfg.TLSCert != "", "pq_mtls", cfg.TLSCA != "",
+		"issuer", cfg.Issuer, "kms", cfg.KMS,
 		"memory", "locked", "memory_encryption", egress.MemoryEncryption())
 	if err := server.Listen(); err != nil {
 		log.Error("stopped", "error", err.Error())

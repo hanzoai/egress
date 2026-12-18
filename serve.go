@@ -3,10 +3,12 @@ package egress
 import (
 	"bufio"
 	"context"
+	"crypto/tls"
 	"crypto/x509"
 	"encoding/json"
 	"log/slog"
 	"net/http"
+	"strings"
 	"sync"
 	"time"
 
@@ -26,6 +28,8 @@ type Server struct {
 	limiter  *limiter
 	circuits circuits
 	fetcher  *http.Client
+	relayer  *http.Client
+	tlsCfg   *tls.Config
 	log      *slog.Logger
 	app      *zip.App
 	// room is how many brokered sessions this replica will hold at once. A
@@ -60,13 +64,22 @@ func New(cfg Config, store Secrets, log *slog.Logger) (*Server, error) {
 	if err := cfg.Check(); err != nil {
 		return nil, err
 	}
+	var tlsCfg *tls.Config
+	if cfg.TLSCert != "" {
+		var err error
+		tlsCfg, err = loadPQTLSServerConfig(cfg.TLSCert, cfg.TLSKey, cfg.TLSCA)
+		if err != nil {
+			return nil, err
+		}
+	}
 	s := &Server{
-		cfg:      cfg,
-		verify:   NewVerifier(cfg.Issuer, cfg.Audience, cfg.JWKS, 5*time.Minute),
-		custody:  newCustody(store),
-		limiter:  &limiter{rpm: cfg.RPM, seen: map[string]*window{}},
-		circuits: circuits{by: map[string]*middleware.Breaker{}},
-		log:      log,
+		cfg:            cfg,
+		verify:         NewVerifier(cfg.Issuer, cfg.Audience, cfg.JWKS, 5*time.Minute),
+		custody:        newCustody(store),
+		limiter:        &limiter{rpm: cfg.RPM, seen: map[string]*window{}},
+		circuits:       circuits{by: map[string]*middleware.Breaker{}},
+		tlsCfg:         tlsCfg,
+		log:            log,
 		room:           make(chan struct{}, room),
 		calls:          make(chan struct{}, inflight),
 		flights:        newFlights(inflight, inflightOrg, inflightWho),
@@ -106,6 +119,17 @@ func New(cfg Config, store Secrets, log *slog.Logger) (*Server, error) {
 		},
 	}
 
+	// Streaming AI relay uses ResponseHeaderTimeout rather than a whole-body
+	// client Timeout so long SSE streams are not truncated mid-generation.
+	streamTr := direct.Clone()
+	streamTr.ResponseHeaderTimeout = cfg.Deadline
+	s.relayer = &http.Client{
+		Transport: streamTr,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+
 	s.app = zip.New(zip.Config{AppName: "egress"})
 
 	// The gate is the FIRST thing registered, and it is registered on the app
@@ -123,6 +147,7 @@ func New(cfg Config, store Secrets, log *slog.Logger) (*Server, error) {
 	s.app.Use(middleware.Recover(), middleware.RequestID(), zip.Handler(s.gate), zip.Handler(s.limit))
 
 	s.app.Raw("POST", "/v1/call", s.call)
+	s.app.Raw("POST", "/v1/relay", s.relay)
 	s.app.Post("/v1/enroll", s.enroll,
 		zip.WithOperationID("egress_enroll"),
 		zip.WithSummary("Seal a customer's own provider key. It is never readable again."))
@@ -147,7 +172,35 @@ func (s *Server) Listen() error {
 		return err
 	}
 	defer shut(open, s.log)
-	return s.app.Listen(s.cfg.Listen)
+	addrs, cleanup := s.listenAddrs()
+	defer cleanup()
+	return s.app.Listen(addrs...)
+}
+
+func (s *Server) listenAddrs() ([]string, func()) {
+	var addrs []string
+	var cleanups []func()
+	if s.tlsCfg != nil {
+		addrs = append(addrs, registerPQTLSAddr(schemeZAPPQTLS, s.cfg.Listen, s.tlsCfg, &cleanups))
+		if s.cfg.HTTPListen != "" {
+			httpAddr := strings.TrimPrefix(strings.TrimPrefix(s.cfg.HTTPListen, "https://"), "http://")
+			addrs = append(addrs, registerPQTLSAddr(schemeHTTPSPQTLS, httpAddr, s.tlsCfg, &cleanups))
+		}
+	} else {
+		addrs = append(addrs, s.cfg.Listen)
+		if s.cfg.HTTPListen != "" {
+			httpAddr := s.cfg.HTTPListen
+			if !strings.Contains(httpAddr, "://") {
+				httpAddr = "http://" + httpAddr
+			}
+			addrs = append(addrs, httpAddr)
+		}
+	}
+	return addrs, func() {
+		for _, fn := range cleanups {
+			fn()
+		}
+	}
 }
 
 // App exposes the router so a test can drive it without a socket.
