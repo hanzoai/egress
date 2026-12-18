@@ -337,7 +337,13 @@ func (s *Server) connect(ctx context.Context, at string, in session, asked map[s
 		if socket(host) {
 			return nil, errors.New("egress: an origin that is not ours must name a host")
 		}
-		cfg.TLSConfig = &tls.Config{ServerName: host, MinVersion: tls.VersionTLS12, RootCAs: s.roots}
+		cfg.TLSConfig = &tls.Config{
+			ServerName:       host,
+			MinVersion:       tls.VersionTLS13,
+			MaxVersion:       tls.VersionTLS13,
+			CurvePreferences: []tls.CurveID{tls.MLKEM1024, tls.X25519MLKEM768},
+			RootCAs:          s.roots,
+		}
 		cfg.LookupFunc = s.lookup
 	}
 
