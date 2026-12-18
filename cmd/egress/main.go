@@ -48,6 +48,7 @@ func main() {
 		log.Error("cannot serve", "error", err.Error())
 		os.Exit(1)
 	}
+	defer func() { _ = server.Close() }()
 	log.Info("serving", "listen", cfg.Listen, "http_listen", cfg.HTTPListen,
 		"pq_tls", cfg.TLSCert != "", "pq_mtls", cfg.TLSCA != "",
 		"issuer", cfg.Issuer, "kms", cfg.KMS,

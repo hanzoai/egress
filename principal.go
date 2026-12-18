@@ -110,9 +110,10 @@ type Verifier struct {
 	// a network.
 	fetch func(context.Context) ([]byte, error)
 
-	mu   sync.Mutex
-	keys []byte
-	at   time.Time
+	mu    sync.Mutex
+	keys  []byte
+	at    time.Time
+	extra []*issuerSource
 }
 
 // NewVerifier returns a Verifier that reads the issuer's key set from jwksURL
@@ -131,31 +132,8 @@ func NewVerifier(issuer, audience, jwksURL string, ttl time.Duration) *Verifier 
 // expiry — an audience-blind verifier accepts a token minted for a different
 // app, and a token with no expiry never stops being spendable.
 func (v *Verifier) Verify(ctx context.Context, authorization string) (Principal, error) {
-	raw := bearer(authorization)
-	if raw == "" {
-		return Principal{}, ErrAnonymous
-	}
-	keys, err := v.keySet(ctx)
-	if err != nil {
-		return Principal{}, fmt.Errorf("%w: keys unavailable", ErrAnonymous)
-	}
-	// Each trusted issuer is asked in turn, exactly: the library compares `iss` to the one it is given.
-	var claims *jwt.Claims
-	for _, iss := range v.issuers {
-		c, err := jwt.ParseJWKS(raw, keys,
-			jwt.WithIssuer(iss),
-			jwt.WithAudience(v.audience),
-			jwt.WithExpiryRequired(),
-		)
-		if err == nil && c != nil {
-			claims = c
-			break
-		}
-	}
-	if claims == nil {
-		return Principal{}, ErrAnonymous
-	}
-	return identify(claims)
+	p, _, err := v.VerifyIdentity(ctx, authorization)
+	return p, err
 }
 
 // platformIssuers are the two spellings of the platform's issuer while it moves from

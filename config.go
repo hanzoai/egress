@@ -118,6 +118,27 @@ type Config struct {
 	// that, which is why it is not required.
 	URLs map[string]string
 
+	// PolicyFile is an optional path to a YAML/JSON declarative route policy
+	// file for /v1/route/:route/* zero-trust credential injection.
+	PolicyFile string
+
+	// Policy is an optional in-memory declarative route policy set (takes
+	// precedence over PolicyFile when both are provided).
+	Policy *PolicySet
+
+	// SecretTTL bounds how long sealed KMS secrets are cached in memory for
+	// declarative policy routes. Zero uses DefaultSecretTTL (30s).
+	SecretTTL time.Duration
+
+	// AuditLog is an optional filesystem path for the append-only structured
+	// JSONL audit log (opened O_APPEND, 0600).
+	AuditLog string
+
+	// WorkloadIssuers registers optional additional trusted OIDC issuers for
+	// workload/CI JWT verification, spelled "issuer=jwks_url" (or bare "issuer"
+	// to reuse the primary JWKS).
+	WorkloadIssuers []string
+
 	// unreadable holds EGRESS_URLS entries that are not provider=url. A typo
 	// there would otherwise be silent, and its symptom — "no upstream is
 	// configured for this provider" at call time — points at the operator who
@@ -146,6 +167,15 @@ func (c *Config) Flags(fs *flag.FlagSet) {
 	fs.StringVar(&c.Postgres, "postgres", env("EGRESS_POSTGRES", ""), "address to broker postgres sessions on, /path/.s.PGSQL.5432 or host:port")
 	fs.IntVar(&c.RPM, "rpm", envInt("EGRESS_RPM", 600), "calls per minute per principal")
 	fs.DurationVar(&c.Deadline, "deadline", envDuration("EGRESS_DEADLINE", 5*time.Minute), "upstream call deadline")
+	fs.StringVar(&c.PolicyFile, "policy", env("EGRESS_POLICY_FILE", ""), "optional YAML/JSON declarative route policy file")
+	fs.DurationVar(&c.SecretTTL, "secret-ttl", envDuration("EGRESS_SECRET_TTL", DefaultSecretTTL), "in-memory TTL for sealed KMS secrets on policy routes")
+	fs.StringVar(&c.AuditLog, "audit-log", env("EGRESS_AUDIT_LOG", ""), "optional append-only JSONL audit log file path")
+	for entry := range strings.SplitSeq(env("EGRESS_WORKLOAD_ISSUERS", ""), ",") {
+		if v := strings.TrimSpace(entry); v != "" {
+			c.WorkloadIssuers = append(c.WorkloadIssuers, v)
+		}
+	}
+	fs.Var(stringList{&c.WorkloadIssuers}, "workload-issuer", "additional trusted OIDC issuer or issuer=jwks_url (repeatable)")
 	// The environment first, then the flags, so a systemd unit can override an
 	// upstream without a command line — which is how this host is configured.
 	// Both are ordinarily empty.
@@ -213,6 +243,23 @@ func (c *Config) Check() error {
 	if c.TLSCA != "" && c.TLSCert == "" {
 		return errors.New("egress: tls-ca requires tls-cert and tls-key")
 	}
+	if c.SecretTTL < 0 {
+		return errors.New("egress: secret-ttl must not be negative")
+	}
+	return nil
+}
+
+// stringList collects repeatable string flags.
+type stringList struct{ into *[]string }
+
+func (s stringList) String() string { return "" }
+
+func (s stringList) Set(v string) error {
+	v = strings.TrimSpace(v)
+	if v == "" {
+		return errors.New("empty value")
+	}
+	*s.into = append(*s.into, v)
 	return nil
 }
 
