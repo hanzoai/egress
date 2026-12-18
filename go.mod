@@ -12,6 +12,7 @@ require (
 	hanzo.ai/kms/sdk/go v1.1.10
 	lux.network/keys v1.4.5
 	lux.network/kms v1.12.29
+	zap-proto.io/go v1.9.7
 	zap-proto.io/http v0.3.13
 	zap-proto.io/zip v1.37.51
 )
@@ -172,7 +173,6 @@ require (
 	lux.network/zap v1.2.13 // indirect
 	lux.network/zapdb v1.10.8 // indirect
 	zap-proto.io/fiber/v3 v3.4.2 // indirect
-	zap-proto.io/go v1.9.5 // indirect
 	zap-proto.io/mcp v1.0.7 // indirect
 )
 

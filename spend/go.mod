@@ -8,13 +8,13 @@ module github.com/hanzoai/egress/spend
 go 1.27.1
 
 require (
-	github.com/valyala/fasthttp v1.71.0
-	github.com/zap-proto/http v0.3.11
+	github.com/valyala/fasthttp v1.72.0
+	zap-proto.io/http v0.3.13
 )
 
 require (
 	github.com/andybalholm/brotli v1.2.1 // indirect
 	github.com/klauspost/compress v1.18.6 // indirect
 	github.com/valyala/bytebufferpool v1.0.0 // indirect
-	github.com/zap-proto/go v1.1.0 // indirect
+	zap-proto.io/go v1.9.5 // indirect
 )

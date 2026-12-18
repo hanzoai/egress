@@ -27,6 +27,19 @@ type Config struct {
 	// network.
 	Listen string
 
+	// HTTPListen is an optional inbound HTTP/HTTPS address (e.g. ":9654") for
+	// streaming HTTP callers (/v1/relay, /v1/call, /v1/fetch, /v1/health).
+	// Empty means ZAP only.
+	HTTPListen string
+
+	// TLSCert, TLSKey, and optional TLSCA enable post-quantum TLS 1.3
+	// (MLKEM1024 / X25519MLKEM768 + FIPS 204 ML-DSA certificates; zero P-256)
+	// on the inbound ZAP and HTTP listeners. When TLSCA is also set, mTLS is
+	// enforced requiring a valid ML-DSA client certificate signed by TLSCA.
+	TLSCert string
+	TLSKey  string
+	TLSCA   string
+
 	// Issuer is the IAM issuer every access token must name in `iss`.
 	Issuer string
 
@@ -117,6 +130,10 @@ type Config struct {
 // systemd unit supplies configuration without putting it in a command line.
 func (c *Config) Flags(fs *flag.FlagSet) {
 	fs.StringVar(&c.Listen, "listen", env("EGRESS_LISTEN", ":9653"), "inbound ZAP address")
+	fs.StringVar(&c.HTTPListen, "http-listen", env("EGRESS_HTTP_LISTEN", ""), "optional inbound HTTP/HTTPS address")
+	fs.StringVar(&c.TLSCert, "tls-cert", env("EGRESS_TLS_CERT", env("HANZO_ZAP_TLS_CERT", "")), "ML-DSA TLS server certificate PEM")
+	fs.StringVar(&c.TLSKey, "tls-key", env("EGRESS_TLS_KEY", env("HANZO_ZAP_TLS_KEY", "")), "ML-DSA TLS server private key PEM")
+	fs.StringVar(&c.TLSCA, "tls-ca", env("EGRESS_TLS_CA", env("HANZO_ZAP_TLS_CA", "")), "optional ML-DSA client CA bundle PEM for mTLS")
 	fs.StringVar(&c.Issuer, "issuer", env("EGRESS_ISSUER", "https://hanzo.id"), "IAM issuer tokens must name")
 	fs.StringVar(&c.JWKS, "jwks", env("EGRESS_JWKS", ""), "issuer JWKS document URL")
 	fs.StringVar(&c.Audience, "audience", env("EGRESS_AUDIENCE", ""), "audience a token must carry")
@@ -189,6 +206,12 @@ func (c *Config) Check() error {
 		if _, _, err := net.SplitHostPort(c.Postgres); err != nil {
 			return fmt.Errorf("egress: postgres wants an absolute socket path or host:port, got %q", c.Postgres)
 		}
+	}
+	if (c.TLSCert == "") != (c.TLSKey == "") {
+		return errors.New("egress: tls-cert and tls-key must both be set")
+	}
+	if c.TLSCA != "" && c.TLSCert == "" {
+		return errors.New("egress: tls-ca requires tls-cert and tls-key")
 	}
 	return nil
 }
