@@ -6,6 +6,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/json"
+	"io"
 	"log/slog"
 	"net/http"
 	"strings"
@@ -22,16 +23,20 @@ import (
 // interchangeable with the next and a suspect one is deleted rather than
 // investigated.
 type Server struct {
-	cfg      Config
-	verify   *Verifier
-	custody  *custody
-	limiter  *limiter
-	circuits circuits
-	fetcher  *http.Client
-	relayer  *http.Client
-	tlsCfg   *tls.Config
-	log      *slog.Logger
-	app      *zip.App
+	cfg         Config
+	verify      *Verifier
+	custody     *custody
+	secretCache *SecretCache
+	policy      *CompiledPolicy
+	audit       *AuditLog
+	limiter     *limiter
+	circuits    circuits
+	fetcher     *http.Client
+	relayer     *http.Client
+	proxyClient *http.Client
+	tlsCfg      *tls.Config
+	log         *slog.Logger
+	app         *zip.App
 	// room is how many brokered sessions this replica will hold at once. A
 	// session is a connection at each end and a goroutine between them, and it
 	// lasts as long as the caller keeps it — so unlike a call it needs a
@@ -72,10 +77,45 @@ func New(cfg Config, store Secrets, log *slog.Logger) (*Server, error) {
 			return nil, err
 		}
 	}
+	var ps *PolicySet
+	if cfg.Policy != nil {
+		ps = cfg.Policy
+	} else if cfg.PolicyFile != "" {
+		var err error
+		ps, err = LoadPolicyFile(cfg.PolicyFile)
+		if err != nil {
+			return nil, err
+		}
+	}
+	secretCache := NewSecretCache(store, cfg.SecretTTL)
+	compiledPolicy, err := CompilePolicy(ps, secretCache)
+	if err != nil {
+		return nil, err
+	}
+	var auditLog *AuditLog
+	if cfg.AuditLog != "" {
+		auditLog, err = OpenAuditLog(cfg.AuditLog)
+		if err != nil {
+			return nil, err
+		}
+	} else {
+		auditLog = NewAuditLog(nil)
+	}
+	ver := NewVerifier(cfg.Issuer, cfg.Audience, cfg.JWKS, 5*time.Minute)
+	for _, entry := range cfg.WorkloadIssuers {
+		if iss, jwksURL, ok := strings.Cut(entry, "="); ok {
+			ver.AddIssuer(iss, jwksURL)
+		} else {
+			ver.AddIssuer(entry, "")
+		}
+	}
 	s := &Server{
 		cfg:            cfg,
-		verify:         NewVerifier(cfg.Issuer, cfg.Audience, cfg.JWKS, 5*time.Minute),
+		verify:         ver,
 		custody:        newCustody(store),
+		secretCache:    secretCache,
+		policy:         compiledPolicy,
+		audit:          auditLog,
 		limiter:        &limiter{rpm: cfg.RPM, seen: map[string]*window{}},
 		circuits:       circuits{by: map[string]*middleware.Breaker{}},
 		tlsCfg:         tlsCfg,
@@ -124,10 +164,17 @@ func New(cfg Config, store Secrets, log *slog.Logger) (*Server, error) {
 	streamTr := direct.Clone()
 	streamTr.ResponseHeaderTimeout = cfg.Deadline
 	s.relayer = &http.Client{
-		Transport: streamTr,
-		CheckRedirect: func(*http.Request, []*http.Request) error {
-			return http.ErrUseLastResponse
-		},
+		Transport:     streamTr,
+		CheckRedirect: blockRedirects,
+	}
+
+	// Declarative policy proxy client: Proxy is nil (ignores HTTP_PROXY env),
+	// TLS certificates are verified, and CheckRedirect ALWAYS blocks redirects.
+	proxyTr := direct.Clone()
+	proxyTr.ResponseHeaderTimeout = cfg.Deadline
+	s.proxyClient = &http.Client{
+		Transport:     proxyTr,
+		CheckRedirect: blockRedirects,
 	}
 
 	s.app = zip.New(zip.Config{AppName: "egress"})
@@ -148,6 +195,8 @@ func New(cfg Config, store Secrets, log *slog.Logger) (*Server, error) {
 
 	s.app.Raw("POST", "/v1/call", s.call)
 	s.app.Raw("POST", "/v1/relay", s.relay)
+	s.app.Raw(zip.MethodAll, "/v1/route/:route/*", s.route)
+	s.app.Raw(zip.MethodAll, "/v1/route/:route", s.route)
 	s.app.Post("/v1/enroll", s.enroll,
 		zip.WithOperationID("egress_enroll"),
 		zip.WithSummary("Seal a customer's own provider key. It is never readable again."))
@@ -206,6 +255,27 @@ func (s *Server) listenAddrs() ([]string, func()) {
 // App exposes the router so a test can drive it without a socket.
 func (s *Server) App() *zip.App { return s.app }
 
+// Close wipes the in-memory sealed secret cache and closes any open audit log.
+func (s *Server) Close() error {
+	s.secretCache.Purge()
+	return s.audit.Close()
+}
+
+// SetAuditWriter directs append-only JSONL audit records to w.
+func (s *Server) SetAuditWriter(w io.Writer) {
+	s.audit.SetWriter(w)
+}
+
+// SetPolicy validates and installs a declarative PolicySet on s.
+func (s *Server) SetPolicy(ps *PolicySet) error {
+	compiled, err := CompilePolicy(ps, s.secretCache)
+	if err != nil {
+		return err
+	}
+	s.policy = compiled
+	return nil
+}
+
 // gate is the only entry point. A caller that cannot be identified is refused before
 // anything reads a credential, because an unidentifiable caller has no tenant
 // to spend from and nobody to bill.
@@ -214,15 +284,67 @@ func (s *Server) gate(c *zip.Ctx) error {
 	if run == "" {
 		run = c.Header("X-Request-ID")
 	}
-	p, err := s.verify.Verify(c.Context(), c.Header("Authorization"))
+	origPath := rawRequestPath(c)
+	p, wc, err := s.verify.VerifyIdentity(c.Context(), c.Header("Authorization"))
 	if err != nil {
-		s.log.Warn("refused",
-			"decision", "deny", "destination", c.Path(),
-			"run", clip(run), "principal", "anonymous", "error", "not identified")
+		if strings.HasPrefix(origPath, "/v1/route/") {
+			s.emitAudit(AuditRecord{
+				CallerSub: "anonymous",
+				Principal: "anonymous",
+				RouteID:   routeIDFromPath(origPath),
+				Method:    strings.ToUpper(strings.TrimSpace(c.Method())),
+				Path:      origPath,
+				Status:    http.StatusUnauthorized,
+				Decision:  "deny",
+				Reason:    "not identified",
+				RunID:     clip(run),
+			}, bearer(c.Header("Authorization")))
+		} else {
+			s.log.Warn("refused",
+				"decision", "deny", "destination", c.Path(),
+				"run", clip(run), "principal", "anonymous", "error", "not identified")
+		}
 		return zip.ErrUnauthorized("not identified")
 	}
-	c.SetContext(withRun(with(c.Context(), p), run))
+	// Reject raw path traversal on /v1/route/ BEFORE Fiber normalizes `..`
+	// segments (which could otherwise route /v1/route/foo/../../v1/health
+	// outside the route handler).
+	if strings.HasPrefix(origPath, "/v1/route/") && hasRawTraversal(origPath) {
+		sub := wc.Subject
+		if sub == "" {
+			sub = p.redacted()
+		}
+		s.emitAudit(AuditRecord{
+			CallerSub:      sub,
+			ServiceAccount: wc.ServiceAccount,
+			RepositoryID:   wc.RepositoryID,
+			Actor:          wc.Actor(),
+			Org:            p.Org,
+			Principal:      p.redacted(),
+			JTI:            wc.JTI,
+			RouteID:        routeIDFromPath(origPath),
+			Method:         strings.ToUpper(strings.TrimSpace(c.Method())),
+			Path:           origPath,
+			Status:         http.StatusForbidden,
+			Decision:       "deny",
+			Reason:         ErrPathDenied.Error(),
+			RunID:          clip(run),
+		}, bearer(c.Header("Authorization")))
+		return zip.Errorf(http.StatusForbidden, "%s", ErrPathDenied.Error())
+	}
+	c.SetContext(withWorkload(withRun(with(c.Context(), p), run), wc))
 	return c.Next()
+}
+
+func routeIDFromPath(raw string) string {
+	rest, ok := strings.CutPrefix(raw, "/v1/route/")
+	if !ok {
+		return ""
+	}
+	if i := strings.IndexByte(rest, '/'); i >= 0 {
+		rest = rest[:i]
+	}
+	return clip(rest)
 }
 
 // limit caps how fast one principal may spend. It is keyed on the verified
