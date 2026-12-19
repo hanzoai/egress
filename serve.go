@@ -158,6 +158,12 @@ func New(cfg Config, store Secrets, log *slog.Logger) (*Server, error) {
 	// pooling and HTTP/2 included, is kept.
 	direct := http.DefaultTransport.(*http.Transport).Clone()
 	direct.Proxy = nil
+	direct.MaxIdleConns = 1024
+	direct.MaxIdleConnsPerHost = 1024
+	direct.MaxConnsPerHost = 0
+	direct.DisableCompression = true
+	direct.WriteBufferSize = 64 << 10
+	direct.ReadBufferSize = 64 << 10
 	proxy.ProxyHttpClient = &http.Client{Timeout: cfg.Deadline, Transport: direct}
 
 	// A cloud call gets the same transport for the same reasons, and one thing

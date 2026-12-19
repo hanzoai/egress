@@ -7,9 +7,11 @@ import (
 	"encoding/pem"
 	"errors"
 	"fmt"
+	"log"
 	"net"
 	"os"
 	"sync"
+	"time"
 
 	"github.com/valyala/fasthttp"
 	"zap-proto.io/go/transport"
@@ -20,11 +22,16 @@ import (
 const (
 	schemeZAPPQTLS   = "egress-zap-pqtls"
 	schemeHTTPSPQTLS = "egress-https-pqtls"
+	zapStreamALPN    = "zap-stream/1"
 )
 
 var (
 	pqTransportOnce sync.Once
 	pqTLSByAddr     sync.Map // string (scheme+"://"+addr) -> *tls.Config
+
+	muxCtxPool = sync.Pool{
+		New: func() any { return &fasthttp.RequestCtx{} },
+	}
 )
 
 func ensurePQTransports() {
@@ -34,8 +41,9 @@ func ensurePQTransports() {
 				cfg, _ := pqTLSByAddr.Load(schemeZAPPQTLS + "://" + addr)
 				tlsCfg, _ := cfg.(*tls.Config)
 				return &pqZAPServer{
-					addr:   addr,
-					tlsCfg: tlsCfg,
+					addr:    addr,
+					tlsCfg:  tlsCfg,
+					handler: h,
 					srv: &zaphttp.Server{
 						Network: zip.NetworkOf(addr),
 						Addr:    addr,
@@ -98,6 +106,7 @@ func loadPQTLSServerConfig(certFile, keyFile, caFile string) (*tls.Config, error
 		MaxVersion:             tls.VersionTLS13,
 		CurvePreferences:       []tls.CurveID{tls.MLKEM1024, tls.X25519MLKEM768},
 		SessionTicketsDisabled: true,
+		NextProtos:             []string{zapStreamALPN, "zap-http/1"},
 	}
 
 	requireClientCert := caFile != ""
@@ -169,22 +178,227 @@ func parsePQCertPool(pemBytes []byte) (*x509.CertPool, error) {
 }
 
 type pqZAPServer struct {
-	addr   string
-	tlsCfg *tls.Config
-	srv    *zaphttp.Server
+	addr    string
+	tlsCfg  *tls.Config
+	handler fasthttp.RequestHandler
+	srv     *zaphttp.Server
+
+	mu       sync.Mutex
+	ln       net.Listener
+	legacyLn *chanListener
+	muxConns map[transport.Conn]struct{}
+	closed   bool
 }
 
 func (z *pqZAPServer) ListenAndServe() error {
-	ln, err := net.Listen(zip.NetworkOf(z.addr), z.addr)
+	rawLn, err := net.Listen(zip.NetworkOf(z.addr), z.addr)
 	if err != nil {
 		return err
 	}
-	return z.srv.Serve(transport.WrapPQListener(ln, z.tlsCfg))
+	ln := transport.WrapPQListener(rawLn, z.tlsCfg)
+	legacyLn := newChanListener(rawLn.Addr())
+
+	z.mu.Lock()
+	z.ln = ln
+	z.legacyLn = legacyLn
+	if z.muxConns == nil {
+		z.muxConns = make(map[transport.Conn]struct{})
+	}
+	z.mu.Unlock()
+
+	go func() { _ = z.srv.Serve(legacyLn) }()
+	defer func() { _ = legacyLn.Close() }()
+
+	for {
+		conn, err := ln.Accept()
+		if err != nil {
+			z.mu.Lock()
+			closed := z.closed
+			z.mu.Unlock()
+			if closed {
+				return nil
+			}
+			var nerr net.Error
+			if errors.As(err, &nerr) && nerr.Timeout() {
+				continue
+			}
+			return err
+		}
+		go z.dispatchConn(conn, legacyLn)
+	}
+}
+
+func (z *pqZAPServer) dispatchConn(conn net.Conn, legacyLn *chanListener) {
+	tc, ok := conn.(*tls.Conn)
+	if !ok {
+		_ = conn.Close()
+		return
+	}
+	_ = tc.SetDeadline(time.Now().Add(10 * time.Second))
+	if err := tc.Handshake(); err != nil {
+		_ = tc.Close()
+		return
+	}
+	_ = tc.SetDeadline(time.Time{})
+
+	if tc.ConnectionState().NegotiatedProtocol == zapStreamALPN {
+		mc := transport.NewStreamConn(tc, nil, z.streamHandler(tc))
+		z.mu.Lock()
+		if z.closed {
+			z.mu.Unlock()
+			_ = mc.Close()
+			return
+		}
+		z.muxConns[mc] = struct{}{}
+		z.mu.Unlock()
+		return
+	}
+	if !legacyLn.enqueue(tc) {
+		_ = tc.Close()
+	}
+}
+
+func (z *pqZAPServer) streamHandler(tc *tls.Conn) transport.StreamHandler {
+	return func(_ uint32, init []byte, s transport.Stream) {
+		ctx := muxCtxPool.Get().(*fasthttp.RequestCtx)
+		ctx.Init2(tc, nil, false)
+		ctx.Request.Reset()
+		ctx.Response.Reset()
+		ctx.ResetUserValues()
+		defer func() {
+			_ = ctx.Response.CloseBodyStream()
+			ctx.Request.Reset()
+			ctx.Response.Reset()
+			ctx.ResetUserValues()
+			muxCtxPool.Put(ctx)
+		}()
+
+		if err := zaphttp.UnmarshalRequest(init, &ctx.Request); err != nil {
+			var eresp fasthttp.Response
+			eresp.SetStatusCode(fasthttp.StatusBadRequest)
+			eresp.Header.SetContentType("text/plain; charset=utf-8")
+			eresp.SetBodyString("malformed request frame: " + err.Error())
+			if frame, merr := zaphttp.MarshalResponse(&eresp); merr == nil {
+				_ = s.Send(frame)
+			}
+			return
+		}
+
+		func() {
+			defer func() {
+				if r := recover(); r != nil {
+					ctx.Response.Reset()
+					ctx.Response.SetStatusCode(fasthttp.StatusInternalServerError)
+					log.Printf("egress pq-zap: handler panic on %s %s: %v", ctx.Method(), ctx.RequestURI(), r)
+				}
+			}()
+			z.handler(ctx)
+		}()
+
+		if ctx.Response.IsBodyStream() {
+			head, err := zaphttp.MarshalResponseHead(&ctx.Response)
+			if err != nil {
+				return
+			}
+			if err := s.Send(head); err != nil {
+				return
+			}
+			cw := &muxStreamChunkWriter{s: s}
+			_ = ctx.Response.BodyWriteTo(cw)
+			return
+		}
+
+		frame, err := zaphttp.MarshalResponse(&ctx.Response)
+		if err != nil {
+			return
+		}
+		_ = s.Send(frame)
+	}
+}
+
+type muxStreamChunkWriter struct {
+	s   transport.Stream
+	err error
+}
+
+func (w *muxStreamChunkWriter) Write(p []byte) (int, error) {
+	if w.err != nil {
+		return 0, w.err
+	}
+	if len(p) == 0 {
+		return 0, nil
+	}
+	if err := w.s.Send(p); err != nil {
+		w.err = err
+		return 0, err
+	}
+	return len(p), nil
 }
 
 func (z *pqZAPServer) Close() error {
-	return z.srv.Close()
+	z.mu.Lock()
+	z.closed = true
+	ln := z.ln
+	legacyLn := z.legacyLn
+	conns := make([]transport.Conn, 0, len(z.muxConns))
+	for c := range z.muxConns {
+		conns = append(conns, c)
+	}
+	clear(z.muxConns)
+	z.mu.Unlock()
+
+	for _, c := range conns {
+		_ = c.Close()
+	}
+	if legacyLn != nil {
+		_ = legacyLn.Close()
+	}
+	_ = z.srv.Close()
+	if ln != nil {
+		return ln.Close()
+	}
+	return nil
 }
+
+type chanListener struct {
+	addr net.Addr
+	ch   chan net.Conn
+	done chan struct{}
+	once sync.Once
+}
+
+func newChanListener(addr net.Addr) *chanListener {
+	return &chanListener{
+		addr: addr,
+		ch:   make(chan net.Conn, 64),
+		done: make(chan struct{}),
+	}
+}
+
+func (l *chanListener) enqueue(c net.Conn) bool {
+	select {
+	case <-l.done:
+		return false
+	case l.ch <- c:
+		return true
+	}
+}
+
+func (l *chanListener) Accept() (net.Conn, error) {
+	select {
+	case c := <-l.ch:
+		return c, nil
+	case <-l.done:
+		return nil, net.ErrClosed
+	}
+}
+
+func (l *chanListener) Close() error {
+	l.once.Do(func() { close(l.done) })
+	return nil
+}
+
+func (l *chanListener) Addr() net.Addr { return l.addr }
 
 type pqHTTPServer struct {
 	addr   string

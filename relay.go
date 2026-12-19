@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"sync"
 	"time"
 
 	"zap-proto.io/zip"
@@ -47,6 +48,13 @@ var relayUpstreams = map[string]string{
 // maxRelayErrorBody bounds error bodies read from an upstream for credential
 // scrubbing before returning to the caller.
 const maxRelayErrorBody = 1 << 20
+
+var relayCopyBufPool = sync.Pool{
+	New: func() any {
+		b := make([]byte, 32*1024)
+		return &b
+	},
+}
 
 // relay forwards one raw AI HTTP request (OpenAI chat/completions, Anthropic
 // messages, NVIDIA NIM, OpenRouter, embeddings, rerank, etc.) with full SSE
@@ -193,7 +201,9 @@ func (s *Server) relay(c *zip.Ctx) error {
 		defer cancel()
 		defer func() { _ = upBody.Close() }()
 
-		buf := make([]byte, 32*1024)
+		bp := relayCopyBufPool.Get().(*[]byte)
+		buf := *bp
+		defer relayCopyBufPool.Put(bp)
 		var total int64
 		for {
 			n, rerr := upBody.Read(buf)
