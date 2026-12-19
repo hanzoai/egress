@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
+	"strings"
 
 	"github.com/hanzoai/egress"
 	kms "lux.network/kms/pkg/store"
@@ -51,6 +52,9 @@ func main() {
 	defer func() { _ = server.Close() }()
 	log.Info("serving", "listen", cfg.Listen, "http_listen", cfg.HTTPListen,
 		"pq_tls", cfg.TLSCert != "", "pq_mtls", cfg.TLSCA != "",
+		"jwks_zap_pq", strings.HasPrefix(strings.ToLower(cfg.JWKS), "zap+pq://"),
+		"kms_zap_pq", strings.HasPrefix(strings.ToLower(cfg.KMS), "zap+pq://"),
+		"iam_zap_pq", strings.HasPrefix(strings.ToLower(cfg.IAM), "zap+pq://"),
 		"issuer", cfg.Issuer, "kms", cfg.KMS, "kms_env", cfg.KMSEnv,
 		"policy_routes", server.RouteCount(),
 		"memory", "locked", "memory_encryption", egress.MemoryEncryption())

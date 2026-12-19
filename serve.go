@@ -34,6 +34,7 @@ type Server struct {
 	fetcher     *http.Client
 	relayer     *http.Client
 	proxyClient *http.Client
+	pqZAPClient *purePQZAPTransport
 	tlsCfg      *tls.Config
 	log         *slog.Logger
 	app         *zip.App
@@ -102,12 +103,24 @@ func New(cfg Config, store Secrets, log *slog.Logger) (*Server, error) {
 		auditLog = NewAuditLog(nil)
 	}
 	ver := NewVerifier(cfg.Issuer, cfg.Audience, cfg.JWKS, 5*time.Minute)
+	needZAPPQJWKS := isZAPPQURL(cfg.JWKS)
 	for _, entry := range cfg.WorkloadIssuers {
 		if iss, jwksURL, ok := strings.Cut(entry, "="); ok {
 			ver.AddIssuer(iss, jwksURL)
+			if isZAPPQURL(jwksURL) {
+				needZAPPQJWKS = true
+			}
 		} else {
 			ver.AddIssuer(entry, "")
 		}
+	}
+	var pqZAPClient *purePQZAPTransport
+	if needZAPPQJWKS {
+		pqZAPClient, err = newPurePQZAPTransport(cfg.TLSCert, cfg.TLSKey, cfg.TLSCA, nil)
+		if err != nil {
+			return nil, err
+		}
+		ver.SetHTTPClient(&http.Client{Timeout: 10 * time.Second, Transport: pqZAPClient})
 	}
 	s := &Server{
 		cfg:            cfg,
@@ -118,6 +131,7 @@ func New(cfg Config, store Secrets, log *slog.Logger) (*Server, error) {
 		audit:          auditLog,
 		limiter:        &limiter{rpm: cfg.RPM, seen: map[string]*window{}},
 		circuits:       circuits{by: map[string]*middleware.Breaker{}},
+		pqZAPClient:    pqZAPClient,
 		tlsCfg:         tlsCfg,
 		log:            log,
 		room:           make(chan struct{}, room),
@@ -271,6 +285,7 @@ func (s *Server) App() *zip.App { return s.app }
 // Close wipes the in-memory sealed secret cache and closes any open audit log.
 func (s *Server) Close() error {
 	s.secretCache.Purge()
+	s.pqZAPClient.CloseIdleConnections()
 	return s.audit.Close()
 }
 

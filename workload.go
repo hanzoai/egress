@@ -129,7 +129,7 @@ func (v *Verifier) AddIssuer(issuer, jwksURL string) {
 	v.extra = append(v.extra, &issuerSource{
 		issuers: trustedIssuers(issuer),
 		ttl:     v.ttl,
-		fetch:   func(ctx context.Context) ([]byte, error) { return get(ctx, jwksURL) },
+		fetch:   func(ctx context.Context) ([]byte, error) { return getWith(ctx, v.client(), jwksURL) },
 	})
 }
 
