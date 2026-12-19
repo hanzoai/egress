@@ -11,6 +11,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/hanzoai/jwt"
@@ -108,7 +109,8 @@ type Verifier struct {
 
 	// fetch reads the JWKS document. A field so a test can supply one without
 	// a network.
-	fetch func(context.Context) ([]byte, error)
+	fetch      func(context.Context) ([]byte, error)
+	httpClient atomic.Pointer[http.Client]
 
 	mu    sync.Mutex
 	keys  []byte
@@ -119,12 +121,26 @@ type Verifier struct {
 // NewVerifier returns a Verifier that reads the issuer's key set from jwksURL
 // and holds it for ttl.
 func NewVerifier(issuer, audience, jwksURL string, ttl time.Duration) *Verifier {
-	return &Verifier{
+	v := &Verifier{
 		issuers:  trustedIssuers(issuer),
 		audience: audience,
 		ttl:      ttl,
-		fetch:    func(ctx context.Context) ([]byte, error) { return get(ctx, jwksURL) },
 	}
+	v.fetch = func(ctx context.Context) ([]byte, error) { return getWith(ctx, v.client(), jwksURL) }
+	return v
+}
+
+// SetHTTPClient sets the HTTP client used to fetch JWKS documents (including
+// zap+pq:// endpoints backed by Pure-PQ mTLS 1.3 ZAP).
+func (v *Verifier) SetHTTPClient(c *http.Client) {
+	v.httpClient.Store(c)
+}
+
+func (v *Verifier) client() *http.Client {
+	if c := v.httpClient.Load(); c != nil {
+		return c
+	}
+	return http.DefaultClient
 }
 
 // Verify returns the principal behind an Authorization header value, or
@@ -224,15 +240,24 @@ func bearer(authorization string) string {
 	return strings.TrimSpace(authorization[len(prefix):])
 }
 
-// get reads a document over HTTPS, bounded in both time and size.
+// get reads a document over HTTP(S), bounded in both time and size.
 func get(ctx context.Context, url string) ([]byte, error) {
+	return getWith(ctx, http.DefaultClient, url)
+}
+
+// getWith reads a document using client (supporting http(s):// and zap+pq://),
+// bounded in both time and size.
+func getWith(ctx context.Context, client *http.Client, url string) ([]byte, error) {
+	if client == nil {
+		client = http.DefaultClient
+	}
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
 		return nil, err
 	}
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := client.Do(req)
 	if err != nil {
 		return nil, err
 	}

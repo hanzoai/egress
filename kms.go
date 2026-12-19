@@ -4,9 +4,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"hanzo.ai/kms/sdk/go/kmsclient"
 )
@@ -44,6 +46,7 @@ func Vault(cfg Config) (Secrets, func(), error) {
 	store := kmsclient.Config{Endpoint: cfg.KMS, Org: cfg.KMSOrg, Env: kmsEnv}
 
 	var identity *kmsclient.Identity
+	var pqZAPRT *purePQZAPTransport
 	if overZAP(cfg.KMS) {
 		m, err := sealed("mnemonic")
 		if err != nil {
@@ -56,17 +59,35 @@ func Vault(cfg Config) (Secrets, func(), error) {
 		store.Identity = identity
 	} else {
 		if cfg.IAM == "" || cfg.ClientID == "" {
-			return nil, nil, errors.New("egress: an http store endpoint needs -iam and -client-id")
+			return nil, nil, errors.New("egress: an http or zap+pq store endpoint needs -iam and -client-id")
 		}
 		secret, err := sealed("client-secret")
 		if err != nil {
 			return nil, nil, fmt.Errorf("egress: %w", err)
 		}
-		store.IAMEndpoint, store.ClientID, store.ClientSecret = cfg.IAM, cfg.ClientID, secret
+		kmsEP, iamEP := cfg.KMS, cfg.IAM
+		if isZAPPQURL(kmsEP) || isZAPPQURL(iamEP) {
+			zapHosts := map[string]bool{}
+			kmsEP, err = rewriteZAPPQToHTTP(kmsEP, zapHosts)
+			if err != nil {
+				return nil, nil, err
+			}
+			iamEP, err = rewriteZAPPQToHTTP(iamEP, zapHosts)
+			if err != nil {
+				return nil, nil, err
+			}
+			pqZAPRT, err = newPurePQZAPTransport(cfg.TLSCert, cfg.TLSKey, cfg.TLSCA, zapHosts)
+			if err != nil {
+				return nil, nil, err
+			}
+			store.HTTPClient = &http.Client{Timeout: 15 * time.Second, Transport: pqZAPRT}
+		}
+		store.Endpoint, store.IAMEndpoint, store.ClientID, store.ClientSecret = kmsEP, iamEP, cfg.ClientID, secret
 	}
 
 	to, err := kmsclient.New(store)
 	if err != nil {
+		pqZAPRT.CloseIdleConnections()
 		identity.Wipe()
 		return nil, nil, fmt.Errorf("egress: open store: %w", err)
 	}
@@ -78,17 +99,20 @@ func Vault(cfg Config) (Secrets, func(), error) {
 	me, err := sealed("identity")
 	if err != nil {
 		_ = to.Close()
+		pqZAPRT.CloseIdleConnections()
 		identity.Wipe()
 		return nil, nil, fmt.Errorf("egress: %w", err)
 	}
 	held, err := envelopeForOrg(&vault{to: to, org: cfg.KMSOrg}, cfg.Recipient, me, cfg.KMSOrg)
 	if err != nil {
 		_ = to.Close()
+		pqZAPRT.CloseIdleConnections()
 		identity.Wipe()
 		return nil, nil, err
 	}
 	return held, func() {
 		_ = to.Close()
+		pqZAPRT.CloseIdleConnections()
 		identity.Wipe()
 	}, nil
 }
