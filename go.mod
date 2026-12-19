@@ -7,12 +7,13 @@ require (
 	github.com/hanzoai/jwt v1.0.1
 	github.com/jackc/pgx/v5 v5.11.0
 	github.com/valyala/fasthttp v1.72.0
+	go.yaml.in/yaml/v3 v3.0.5
 	golang.org/x/sys v0.47.0
 	hanzo.ai/ai v1.833.395
 	hanzo.ai/kms/sdk/go v1.1.10
 	lux.network/keys v1.4.5
 	lux.network/kms v1.12.29
-	zap-proto.io/go v1.9.7
+	zap-proto.io/go v1.9.8
 	zap-proto.io/http v0.3.13
 	zap-proto.io/zip v1.37.51
 )
@@ -136,7 +137,6 @@ require (
 	go.opentelemetry.io/otel/sdk/log v0.20.0 // indirect
 	go.opentelemetry.io/otel/trace v1.44.0 // indirect
 	go.uber.org/mock v0.6.0 // indirect
-	go.yaml.in/yaml/v3 v3.0.5 // indirect
 	golang.org/x/crypto v0.54.0 // indirect
 	golang.org/x/exp v0.0.0-20260529124908-c761662dc8c9 // indirect
 	golang.org/x/mod v0.37.0 // indirect

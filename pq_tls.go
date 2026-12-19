@@ -179,7 +179,7 @@ func (z *pqZAPServer) ListenAndServe() error {
 	if err != nil {
 		return err
 	}
-	return z.srv.Serve(tls.NewListener(ln, z.tlsCfg))
+	return z.srv.Serve(transport.WrapPQListener(ln, z.tlsCfg))
 }
 
 func (z *pqZAPServer) Close() error {
@@ -197,7 +197,7 @@ func (h *pqHTTPServer) ListenAndServe() error {
 	if err != nil {
 		return err
 	}
-	return h.srv.Serve(tls.NewListener(ln, h.tlsCfg))
+	return h.srv.Serve(transport.WrapPQListener(ln, h.tlsCfg))
 }
 
 func (h *pqHTTPServer) Close() error {

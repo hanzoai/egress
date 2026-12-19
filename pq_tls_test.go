@@ -314,3 +314,100 @@ func TestPQTLSListenersEnforceMLKEMAndMLDSAOnZAPAndHTTPS(t *testing.T) {
 		t.Fatalf("missing client cert was not rejected with TLS alert: %v", err)
 	}
 }
+
+func TestPQTLS_ZAP_WithExplicitPlaintextHTTP8080(t *testing.T) {
+	pki := makeTestMLDSAPKI(t)
+	zapAddr := freeTCPAddr(t)
+	httpAddr := freeTCPAddr(t)
+
+	s, key := serving(t, newStore(nil), 100)
+	tlsCfg, err := loadPQTLSServerConfig(pki.certFile, pki.keyFile, pki.caFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.cfg.Listen = zapAddr
+	s.cfg.HTTPListen = "http://" + httpAddr
+	s.tlsCfg = tlsCfg
+
+	go func() { _ = s.Listen() }()
+	t.Cleanup(func() { _ = s.App().Shutdown() })
+	waitFor(t, zapAddr)
+	waitFor(t, httpAddr)
+
+	jwtTok := token(t, key, nil)
+
+	// 1. Plaintext HTTP :8080 serves unauthenticated /healthz + authenticated /v1/health.
+	resp, err := (&http.Client{Timeout: 5 * time.Second}).Get("http://" + httpAddr + "/healthz")
+	if err != nil {
+		t.Fatalf("HTTP /healthz failed: %v", err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || !strings.Contains(string(body), `"status":"ok"`) {
+		t.Fatalf("HTTP /healthz = %d %s", resp.StatusCode, body)
+	}
+
+	req, _ := http.NewRequest(http.MethodGet, "http://"+httpAddr+"/v1/health", nil)
+	req.Header.Set("Authorization", "Bearer "+jwtTok)
+	resp, err = (&http.Client{Timeout: 5 * time.Second}).Do(req)
+	if err != nil {
+		t.Fatalf("HTTP /v1/health failed: %v", err)
+	}
+	body, _ = io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || !strings.Contains(string(body), `"ready":true`) {
+		t.Fatalf("HTTP /v1/health = %d %s", resp.StatusCode, body)
+	}
+
+	// 2. ZAP listener simultaneously enforces Pure-PQ mTLS 1.3 (MLKEM1024 + ML-DSA-65).
+	zapClientTLS := &tls.Config{
+		ServerName:       "egress.internal",
+		RootCAs:          pki.caPool,
+		Certificates:     []tls.Certificate{pki.pair},
+		MinVersion:       tls.VersionTLS13,
+		MaxVersion:       tls.VersionTLS13,
+		CurvePreferences: []tls.CurveID{tls.MLKEM1024},
+	}
+	conn, err := tls.DialWithDialer(&net.Dialer{Timeout: 3 * time.Second}, "tcp", zapAddr, zapClientTLS)
+	if err != nil {
+		t.Fatalf("ZAP Pure-PQ mTLS dial failed: %v", err)
+	}
+	defer conn.Close()
+	if st := conn.ConnectionState(); st.CurveID != tls.MLKEM1024 || st.Version != tls.VersionTLS13 {
+		t.Fatalf("ZAP negotiated %v / 0x%x, want MLKEM1024 / TLS 1.3", st.CurveID, st.Version)
+	}
+	var zreq fasthttp.Request
+	zreq.SetRequestURI("http://egress/healthz")
+	zreq.Header.SetMethod(http.MethodGet)
+	frame, err := zaphttp.MarshalRequest(&zreq)
+	if err != nil {
+		t.Fatalf("marshal ZAP request: %v", err)
+	}
+	var hdr [4]byte
+	binary.BigEndian.PutUint32(hdr[:], uint32(len(frame)))
+	if _, err := conn.Write(append(hdr[:], frame...)); err != nil {
+		t.Fatalf("write ZAP frame: %v", err)
+	}
+	if _, err := io.ReadFull(conn, hdr[:]); err != nil {
+		t.Fatalf("read ZAP length: %v", err)
+	}
+	respBuf := make([]byte, binary.BigEndian.Uint32(hdr[:]))
+	if _, err := io.ReadFull(conn, respBuf); err != nil {
+		t.Fatalf("read ZAP response: %v", err)
+	}
+	var zresp fasthttp.Response
+	if err := zaphttp.UnmarshalResponse(respBuf, &zresp); err != nil {
+		t.Fatalf("unmarshal ZAP response: %v", err)
+	}
+	if zresp.StatusCode() != http.StatusOK || !strings.Contains(string(zresp.Body()), `"status":"ok"`) {
+		t.Fatalf("ZAP /healthz = %d %s", zresp.StatusCode(), zresp.Body())
+	}
+
+	// 3. Classical P-256 / X25519 still rejected on ZAP listener.
+	classicalCfg := zapClientTLS.Clone()
+	classicalCfg.CurvePreferences = []tls.CurveID{tls.CurveP256, tls.X25519}
+	if cc, err := tls.DialWithDialer(&net.Dialer{Timeout: 3 * time.Second}, "tcp", zapAddr, classicalCfg); err == nil {
+		_ = cc.Close()
+		t.Fatal("classical P-256/X25519 handshake unexpectedly succeeded on ZAP listener")
+	}
+}
