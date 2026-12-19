@@ -1,6 +1,9 @@
 package egress
 
 import (
+	"bufio"
+	"bytes"
+	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/mldsa"
@@ -11,6 +14,7 @@ import (
 	"encoding/binary"
 	"encoding/pem"
 	"errors"
+	"fmt"
 	"io"
 	"math/big"
 	"net"
@@ -18,10 +22,12 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/valyala/fasthttp"
+	"zap-proto.io/go/transport"
 	zaphttp "zap-proto.io/http"
 )
 
@@ -409,5 +415,147 @@ func TestPQTLS_ZAP_WithExplicitPlaintextHTTP8080(t *testing.T) {
 	if cc, err := tls.DialWithDialer(&net.Dialer{Timeout: 3 * time.Second}, "tcp", zapAddr, classicalCfg); err == nil {
 		_ = cc.Close()
 		t.Fatal("classical P-256/X25519 handshake unexpectedly succeeded on ZAP listener")
+	}
+}
+
+func TestPQZAPServerALPNMuxStreamCoexistsWithLegacy(t *testing.T) {
+	pki := makeTestMLDSAPKI(t)
+	tlsCfg, err := loadPQTLSServerConfig(pki.certFile, pki.keyFile, pki.caFile)
+	if err != nil {
+		t.Fatalf("loadPQTLSServerConfig: %v", err)
+	}
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := ln.Addr().String()
+	_ = ln.Close()
+
+	h := func(ctx *fasthttp.RequestCtx) {
+		if string(ctx.Path()) == "/stream" {
+			ctx.Response.Header.SetContentType("text/event-stream")
+			ctx.SetBodyStreamWriter(func(w *bufio.Writer) {
+				for i := 0; i < 8; i++ {
+					_, _ = fmt.Fprintf(w, "data: chunk-%d\n\n", i)
+					_ = w.Flush()
+				}
+				_, _ = w.WriteString("data: [DONE]\n\n")
+				_ = w.Flush()
+			})
+			return
+		}
+		ctx.SetStatusCode(fasthttp.StatusOK)
+		ctx.Response.Header.SetContentType("application/json")
+		ctx.SetBodyString(`{"ok":true}`)
+	}
+
+	srv := &pqZAPServer{
+		addr:    addr,
+		tlsCfg:  tlsCfg,
+		handler: h,
+		srv:     &zaphttp.Server{Network: "tcp", Addr: addr, Handler: h},
+	}
+	go func() { _ = srv.ListenAndServe() }()
+	defer func() { _ = srv.Close() }()
+
+	for i := 0; i < 40; i++ {
+		if c, derr := net.DialTimeout("tcp", addr, 50*time.Millisecond); derr == nil {
+			_ = c.Close()
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	// 1. Modern ALPN "zap-stream/1" multiplexed Pure-PQ client (4 lanes, 32 concurrent streams).
+	muxCfg := transport.PurePQTLSConfig(&tls.Config{
+		Certificates: []tls.Certificate{pki.pair},
+		RootCAs:      pki.caPool,
+		ServerName:   "localhost",
+		NextProtos:   []string{zapStreamALPN},
+	})
+	conn, err := transport.DialStripedPurePQ("tcp", addr, muxCfg, 4)
+	if err != nil {
+		t.Fatalf("DialStripedPurePQ: %v", err)
+	}
+	defer conn.Close()
+	if st := conn.TLS(); st == nil || st.NegotiatedProtocol != zapStreamALPN {
+		t.Fatalf("NegotiatedProtocol = %v, want %q", st, zapStreamALPN)
+	}
+
+	var req fasthttp.Request
+	req.Header.SetMethod(http.MethodPost)
+	req.SetRequestURI("/stream")
+	req.Header.SetHost("localhost")
+	reqBytes, err := zaphttp.MarshalRequest(&req)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var wg sync.WaitGroup
+	errCh := make(chan error, 32)
+	for i := 0; i < 32; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			st, err := conn.OpenStream(1, reqBytes)
+			if err != nil {
+				errCh <- err
+				return
+			}
+			defer func() { _ = st.CloseSend() }()
+			head, err := st.Recv()
+			if err != nil {
+				errCh <- err
+				return
+			}
+			var fresp fasthttp.Response
+			if err := zaphttp.UnmarshalResponseHead(head, &fresp); err != nil {
+				errCh <- err
+				return
+			}
+			var buf bytes.Buffer
+			for {
+				chunk, err := st.Recv()
+				if err == io.EOF {
+					break
+				}
+				if err != nil {
+					errCh <- err
+					return
+				}
+				buf.Write(chunk)
+			}
+			if bytes.Count(buf.Bytes(), []byte("chunk-")) != 8 || !bytes.Contains(buf.Bytes(), []byte("[DONE]")) {
+				errCh <- fmt.Errorf("truncated stream: %q", buf.String())
+			}
+		}()
+	}
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Fatalf("mux stream error: %v", err)
+	}
+
+	// 2. Legacy zaphttp client (no ALPN) still works on the exact same port.
+	legacyCfg := transport.PurePQTLSConfig(&tls.Config{
+		Certificates: []tls.Certificate{pki.pair},
+		RootCAs:      pki.caPool,
+		ServerName:   "localhost",
+	})
+	tr := zaphttp.Dial("tcp", addr)
+	tr.SetDialContext(func(ctx context.Context, network, a string) (net.Conn, error) {
+		return (&tls.Dialer{Config: legacyCfg}).DialContext(ctx, network, a)
+	})
+	defer tr.CloseIdleConnections()
+	var lreq fasthttp.Request
+	lreq.Header.SetMethod(http.MethodGet)
+	lreq.SetRequestURI("/healthz")
+	lreq.Header.SetHost("localhost")
+	var lresp fasthttp.Response
+	if err := tr.Do(&lreq, &lresp); err != nil {
+		t.Fatalf("legacy zaphttp Do failed: %v", err)
+	}
+	if lresp.StatusCode() != http.StatusOK || string(lresp.Body()) != `{"ok":true}` {
+		t.Fatalf("legacy zaphttp resp = %d %q", lresp.StatusCode(), string(lresp.Body()))
 	}
 }
