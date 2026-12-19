@@ -238,8 +238,15 @@ func (s *Server) listenAddrs() ([]string, func()) {
 	if s.tlsCfg != nil {
 		addrs = append(addrs, registerPQTLSAddr(schemeZAPPQTLS, s.cfg.Listen, s.tlsCfg, &cleanups))
 		if s.cfg.HTTPListen != "" {
-			httpAddr := strings.TrimPrefix(strings.TrimPrefix(s.cfg.HTTPListen, "https://"), "http://")
-			addrs = append(addrs, registerPQTLSAddr(schemeHTTPSPQTLS, httpAddr, s.tlsCfg, &cleanups))
+			if strings.HasPrefix(s.cfg.HTTPListen, "http://") {
+				// Explicit http:// keeps operational /healthz probes and
+				// transitional in-cluster HTTP callers working with zero
+				// downtime while ZAP :9653 enforces Pure-PQ mTLS 1.3.
+				addrs = append(addrs, s.cfg.HTTPListen)
+			} else {
+				httpAddr := strings.TrimPrefix(s.cfg.HTTPListen, "https://")
+				addrs = append(addrs, registerPQTLSAddr(schemeHTTPSPQTLS, httpAddr, s.tlsCfg, &cleanups))
+			}
 		}
 	} else {
 		addrs = append(addrs, s.cfg.Listen)
