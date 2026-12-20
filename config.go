@@ -165,7 +165,7 @@ func (c *Config) Flags(fs *flag.FlagSet) {
 	fs.StringVar(&c.TLSCert, "tls-cert", env("EGRESS_TLS_CERT", env("HANZO_ZAP_TLS_CERT", "")), "ML-DSA TLS server certificate PEM")
 	fs.StringVar(&c.TLSKey, "tls-key", env("EGRESS_TLS_KEY", env("HANZO_ZAP_TLS_KEY", "")), "ML-DSA TLS server private key PEM")
 	fs.StringVar(&c.TLSCA, "tls-ca", env("EGRESS_TLS_CA", env("HANZO_ZAP_TLS_CA", "")), "optional ML-DSA client CA bundle PEM for mTLS")
-	fs.StringVar(&c.Issuer, "issuer", env("EGRESS_ISSUER", "https://hanzo.id"), "IAM issuer tokens must name")
+	fs.StringVar(&c.Issuer, "issuer", env("EGRESS_ISSUER", "https://hanzo.ai"), "IAM issuer tokens must name")
 	fs.StringVar(&c.JWKS, "jwks", env("EGRESS_JWKS", ""), "issuer JWKS document URL")
 	fs.StringVar(&c.Audience, "audience", env("EGRESS_AUDIENCE", ""), "audience a token must carry")
 	fs.StringVar(&c.KMS, "kms", env("EGRESS_KMS", ""), "KMS endpoint, zap://host:port")

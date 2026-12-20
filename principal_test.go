@@ -260,6 +260,47 @@ func TestVerifierRefusesWhatIsNotAStandardMLDSA65Token(t *testing.T) {
 	}
 }
 
+// The first spelling of a machine token — alg MLDSA65, the key published as kty MLDSA —
+// is not read: a token that is correctly signed in it is refused, whichever spelling
+// the issuer's key is published in.
+func TestVerifierRefusesTheFirstSpellingOfAMachineToken(t *testing.T) {
+	key := issuerKey(t)
+	h, err := json.Marshal(map[string]any{"alg": "MLDSA65", "kid": key.Name, "typ": "JWT"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	c, err := json.Marshal(goodClaims())
+	if err != nil {
+		t.Fatal(err)
+	}
+	input := b64.EncodeToString(h) + "." + b64.EncodeToString(c)
+	sig, err := authz.SigningMethodMLDSA65.Sign(input, key.sk)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw := input + "." + b64.EncodeToString(sig)
+
+	first, err := json.Marshal(map[string]any{"keys": []any{
+		map[string]any{"kty": "MLDSA", "alg": "MLDSA65", "kid": key.Name, "x": b64.EncodeToString(key.sk.PublicKey().Bytes())},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	registered, err := buildJWKS(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, set := range map[string][]byte{"key published as kty MLDSA": first, "key published as kty AKP": registered} {
+		t.Run(name, func(t *testing.T) {
+			v := NewVerifier(issuer, audience, "", time.Minute)
+			v.fetch = func(context.Context) ([]byte, error) { return set, nil }
+			if _, err := v.Verify(context.Background(), "Bearer "+raw); !errors.Is(err, ErrAnonymous) {
+				t.Fatalf("err = %v, want ErrAnonymous", err)
+			}
+		})
+	}
+}
+
 func TestUnusableKeysInTheSetDoNotDenyTheRest(t *testing.T) {
 	key := issuerKey(t)
 	pub := b64.EncodeToString(key.sk.PublicKey().Bytes())

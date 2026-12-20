@@ -319,7 +319,7 @@ type keyCache struct {
 	ks atomic.Pointer[parsedKeySet]
 
 	mu    sync.Mutex // one fetch at a time; held for the length of the request
-	tried time.Time  // the last fetch attempted, whether or not it succeeded
+	tried time.Time  // when the last fetch ended, whether or not it succeeded
 }
 
 func (s *parsedKeySet) has(kid string) bool {
@@ -344,9 +344,12 @@ func (c *keyCache) get(ctx context.Context, kid string, ttl time.Duration, fetch
 	due := prev == nil || time.Since(prev.fetchedAt) >= ttl || (kid != "" && !prev.has(kid))
 	var err error
 	if due && time.Since(c.tried) >= refetchFloor {
-		c.tried = time.Now()
+		// The fetch is the cache's, not this caller's: a caller that gives up must
+		// not leave the callers waiting behind it with an error nobody earned, and
+		// the floor runs from when the fetch ends.
 		var keys []byte
-		keys, err = fetch(ctx)
+		keys, err = fetch(context.WithoutCancel(ctx))
+		c.tried = time.Now()
 		if err == nil && len(keys) == 0 {
 			err = errors.New("empty key set")
 		}
