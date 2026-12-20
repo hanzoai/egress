@@ -127,7 +127,7 @@ func (s *Server) relay(c *zip.Ctx) error {
 	}
 
 	bodyCopy := bytes.Clone(c.Body())
-	ctx, cancel := context.WithTimeout(context.Background(), s.cfg.Deadline)
+	ctx, cancel := context.WithTimeout(c.Context(), s.cfg.Deadline)
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, target, bytes.NewReader(bodyCopy))
 	if err != nil {
 		cancel()
@@ -158,7 +158,11 @@ func (s *Server) relay(c *zip.Ctx) error {
 	resp, err := s.relayer.Do(req)
 	if err != nil {
 		cancel()
-		breaker.Report(err, 0)
+		// Only penalize the upstream circuit breaker on genuine upstream
+		// failures; caller cancellation must not trip the breaker for others.
+		if c.Context().Err() == nil {
+			breaker.Report(err, 0)
+		}
 		clean := scrub(err, key)
 		return deny(dest, zip.Errorf(http.StatusBadGateway, "%s", clean.Error()), clean.Error())
 	}

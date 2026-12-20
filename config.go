@@ -17,6 +17,11 @@ import (
 	"time"
 )
 
+// DefaultResponseHeaderTimeout bounds how long an outbound upstream has to
+// return HTTP response headers before aborting, while keeping long-running
+// streaming bodies bounded by Deadline once headers arrive.
+const DefaultResponseHeaderTimeout = 15 * time.Second
+
 // Config is everything the process needs to run. Every field either has a safe
 // default or is required; there is no third state where a missing value is
 // quietly tolerated, because the values without defaults are the ones that
@@ -115,6 +120,12 @@ type Config struct {
 	// Deadline bounds one upstream call.
 	Deadline time.Duration
 
+	// ResponseHeaderTimeout bounds how long an upstream has to return HTTP
+	// response headers on /v1/relay and /v1/route/* calls. Zero defaults to
+	// DefaultResponseHeaderTimeout (15s) capped at Deadline; once headers
+	// arrive, streaming bodies continue up to Deadline.
+	ResponseHeaderTimeout time.Duration
+
 	// URLs OVERRIDES where a provider answers. It is empty in the ordinary case:
 	// a model dialect carries its vendor's endpoint and a cloud's address is
 	// stated once in `clouds`, because where DigitalOcean answers is a fact about
@@ -186,6 +197,7 @@ func (c *Config) Flags(fs *flag.FlagSet) {
 	fs.IntVar(&c.InflightOrg, "inflight-org", envInt("EGRESS_INFLIGHT_ORG", inflightOrg), "max concurrent in-flight upstream calls per organization")
 	fs.IntVar(&c.InflightWho, "inflight-who", envInt("EGRESS_INFLIGHT_WHO", inflightWho), "max concurrent in-flight upstream calls per principal")
 	fs.DurationVar(&c.Deadline, "deadline", envDuration("EGRESS_DEADLINE", 5*time.Minute), "upstream call deadline")
+	fs.DurationVar(&c.ResponseHeaderTimeout, "response-header-timeout", envDuration("EGRESS_RESPONSE_HEADER_TIMEOUT", DefaultResponseHeaderTimeout), "upstream response header timeout")
 	fs.StringVar(&c.PolicyFile, "policy", env("EGRESS_POLICY_FILE", ""), "optional YAML/JSON declarative route policy file")
 	fs.DurationVar(&c.SecretTTL, "secret-ttl", envDuration("EGRESS_SECRET_TTL", DefaultSecretTTL), "in-memory TTL for sealed KMS secrets on policy routes")
 	fs.StringVar(&c.AuditLog, "audit-log", env("EGRESS_AUDIT_LOG", ""), "optional append-only JSONL audit log file path")
@@ -228,6 +240,9 @@ func (c *Config) Check() error {
 	}
 	if c.RPM <= 0 || c.Deadline <= 0 {
 		return errors.New("egress: rpm and deadline must be positive")
+	}
+	if c.ResponseHeaderTimeout < 0 {
+		return errors.New("egress: response-header-timeout must not be negative")
 	}
 	if c.Inflight < 0 || c.InflightOrg < 0 || c.InflightWho < 0 {
 		return errors.New("egress: inflight limits must not be negative")

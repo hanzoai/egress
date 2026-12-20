@@ -140,7 +140,7 @@ func (s *Server) route(c *zip.Ctx) error {
 		return deny(http.StatusForbidden, "", rawOrigPath, ErrPathDenied.Error(), nil)
 	}
 
-	cr, found := s.policy.Route(routeID)
+	cr, found := s.policy.Load().Route(routeID)
 	if !found {
 		return deny(http.StatusForbidden, "", rawSubpath, ErrRouteNotFound.Error(), nil)
 	}
@@ -191,7 +191,7 @@ func (s *Server) route(c *zip.Ctx) error {
 		bodyReader = bytes.NewReader(bodyBytes)
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), s.cfg.Deadline)
+	ctx, cancel := context.WithTimeout(c.Context(), s.cfg.Deadline)
 	req, err := http.NewRequestWithContext(ctx, method, targetURL.String(), bodyReader)
 	if err != nil {
 		cancel()
@@ -230,7 +230,9 @@ func (s *Server) route(c *zip.Ctx) error {
 	resp, err := client.Do(req)
 	if err != nil {
 		cancel()
-		breaker.Report(err, 0)
+		if c.Context().Err() == nil {
+			breaker.Report(err, 0)
+		}
 		cleanErr := scrubber.ScrubString(err.Error(), jn)
 		return deny(http.StatusBadGateway, targetHost, decodedPath, cleanErr, scrubber)
 	}

@@ -6,6 +6,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/json"
+	"errors"
 	"io"
 	"log/slog"
 	"net/http"
@@ -28,7 +29,7 @@ type Server struct {
 	verify      *Verifier
 	custody     *custody
 	secretCache *SecretCache
-	policy      *CompiledPolicy
+	policy      atomic.Pointer[CompiledPolicy]
 	audit       *AuditLog
 	limiter     *limiter
 	circuits    circuits
@@ -144,7 +145,6 @@ func New(cfg Config, store Secrets, log *slog.Logger) (*Server, error) {
 		verify:         ver,
 		custody:        newCustody(store),
 		secretCache:    secretCache,
-		policy:         compiledPolicy,
 		audit:          auditLog,
 		limiter:        newLimiter(cfg.RPM),
 		circuits:       circuits{by: map[string]*middleware.Breaker{}},
@@ -157,6 +157,7 @@ func New(cfg Config, store Secrets, log *slog.Logger) (*Server, error) {
 		sessionFlights: newFlights(room, roomOrg, roomWho),
 		lookup:         reachable,
 	}
+	s.policy.Store(compiledPolicy)
 	// The dialects make their provider call through one client hanzoai/ai
 	// keeps as a package variable, and it holds nothing until a process puts
 	// something there. Egress puts its own there: the outbound leg belongs to
@@ -196,10 +197,19 @@ func New(cfg Config, store Secrets, log *slog.Logger) (*Server, error) {
 		},
 	}
 
+	respHdrTimeout := cfg.ResponseHeaderTimeout
+	if respHdrTimeout <= 0 {
+		respHdrTimeout = DefaultResponseHeaderTimeout
+	}
+	if cfg.Deadline > 0 && respHdrTimeout > cfg.Deadline {
+		respHdrTimeout = cfg.Deadline
+	}
+
 	// Streaming AI relay uses ResponseHeaderTimeout rather than a whole-body
-	// client Timeout so long SSE streams are not truncated mid-generation.
+	// client Timeout so dead upstreams release slots promptly without truncating
+	// long SSE streams once response headers arrive.
 	streamTr := direct.Clone()
-	streamTr.ResponseHeaderTimeout = cfg.Deadline
+	streamTr.ResponseHeaderTimeout = respHdrTimeout
 	s.relayer = &http.Client{
 		Transport:     streamTr,
 		CheckRedirect: blockRedirects,
@@ -208,7 +218,7 @@ func New(cfg Config, store Secrets, log *slog.Logger) (*Server, error) {
 	// Declarative policy proxy client: Proxy is nil (ignores HTTP_PROXY env),
 	// TLS certificates are verified, and CheckRedirect ALWAYS blocks redirects.
 	proxyTr := direct.Clone()
-	proxyTr.ResponseHeaderTimeout = cfg.Deadline
+	proxyTr.ResponseHeaderTimeout = respHdrTimeout
 	s.proxyClient = &http.Client{
 		Transport:     proxyTr,
 		CheckRedirect: blockRedirects,
@@ -265,6 +275,8 @@ func (s *Server) Listen() error {
 		return err
 	}
 	defer shut(open, s.log)
+	stopReload := s.WatchPolicyReload()
+	defer stopReload()
 	addrs, cleanup := s.listenAddrs()
 	defer cleanup()
 	return s.app.Listen(addrs...)
@@ -320,22 +332,43 @@ func (s *Server) SetAuditWriter(w io.Writer) {
 	s.audit.SetWriter(w)
 }
 
-// SetPolicy validates and installs a declarative PolicySet on s.
+// SetPolicy validates and atomically installs a declarative PolicySet on s.
+// If validation fails, the previous active policy stays intact (fail-closed).
 func (s *Server) SetPolicy(ps *PolicySet) error {
 	compiled, err := CompilePolicy(ps, s.secretCache)
 	if err != nil {
 		return err
 	}
-	s.policy = compiled
+	s.policy.Store(compiled)
 	return nil
+}
+
+// ReloadPolicyFile loads, parses, and fully validates a declarative policy file
+// before atomically swapping it into s. If any step fails, the previous active
+// policy remains untouched (fail-closed).
+func (s *Server) ReloadPolicyFile(filePath string) error {
+	if strings.TrimSpace(filePath) == "" {
+		return errors.New("egress: policy file path is empty")
+	}
+	ps, err := LoadPolicyFile(filePath)
+	if err != nil {
+		return err
+	}
+	return s.SetPolicy(ps)
+}
+
+// ReloadPolicy atomically reloads s.cfg.PolicyFile if configured.
+func (s *Server) ReloadPolicy() error {
+	return s.ReloadPolicyFile(s.cfg.PolicyFile)
 }
 
 // RouteCount returns the number of compiled declarative policy routes.
 func (s *Server) RouteCount() int {
-	if s.policy == nil {
+	cp := s.policy.Load()
+	if cp == nil {
 		return 0
 	}
-	return len(s.policy.routes)
+	return len(cp.routes)
 }
 
 // healthz answers unauthenticated operational liveness/readiness probes with
