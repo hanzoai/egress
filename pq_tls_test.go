@@ -212,34 +212,32 @@ func TestPQTLSListenersEnforceMLKEMAndMLDSAOnZAPAndHTTPS(t *testing.T) {
 	jwtTok := token(t, key, nil)
 
 	// 1. Pure-PQ MLKEM1024 + ML-DSA-65 mTLS succeeds over HTTPS listener.
-	for _, curve := range []tls.CurveID{tls.MLKEM1024, tls.X25519MLKEM768} {
-		client := &http.Client{
-			Timeout: 5 * time.Second,
-			Transport: &http.Transport{
-				TLSClientConfig: &tls.Config{
-					ServerName:       "egress.internal",
-					RootCAs:          pki.caPool,
-					Certificates:     []tls.Certificate{pki.pair},
-					MinVersion:       tls.VersionTLS13,
-					MaxVersion:       tls.VersionTLS13,
-					CurvePreferences: []tls.CurveID{curve},
-				},
+	client := &http.Client{
+		Timeout: 5 * time.Second,
+		Transport: &http.Transport{
+			TLSClientConfig: &tls.Config{
+				ServerName:       "egress.internal",
+				RootCAs:          pki.caPool,
+				Certificates:     []tls.Certificate{pki.pair},
+				MinVersion:       tls.VersionTLS13,
+				MaxVersion:       tls.VersionTLS13,
+				CurvePreferences: []tls.CurveID{tls.MLKEM1024},
 			},
-		}
-		req, _ := http.NewRequest(http.MethodGet, "https://"+httpsAddr+"/v1/health", nil)
-		req.Header.Set("Authorization", "Bearer "+jwtTok)
-		resp, err := client.Do(req)
-		if err != nil {
-			t.Fatalf("HTTPS PQ-mTLS (%v) failed: %v", curve, err)
-		}
-		body, _ := io.ReadAll(resp.Body)
-		_ = resp.Body.Close()
-		if resp.StatusCode != http.StatusOK || !strings.Contains(string(body), `"ready":true`) {
-			t.Fatalf("HTTPS PQ-mTLS (%v) = %d %s", curve, resp.StatusCode, body)
-		}
-		if resp.TLS == nil || resp.TLS.Version != tls.VersionTLS13 || resp.TLS.CurveID != curve {
-			t.Fatalf("unexpected TLS state: %+v", resp.TLS)
-		}
+		},
+	}
+	httpReq, _ := http.NewRequest(http.MethodGet, "https://"+httpsAddr+"/v1/health", nil)
+	httpReq.Header.Set("Authorization", "Bearer "+jwtTok)
+	resp, err := client.Do(httpReq)
+	if err != nil {
+		t.Fatalf("HTTPS Pure-PQ mTLS (MLKEM1024) failed: %v", err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || !strings.Contains(string(body), `"ready":true`) {
+		t.Fatalf("HTTPS Pure-PQ mTLS (MLKEM1024) = %d %s", resp.StatusCode, body)
+	}
+	if resp.TLS == nil || resp.TLS.Version != tls.VersionTLS13 || resp.TLS.CurveID != tls.MLKEM1024 {
+		t.Fatalf("unexpected TLS state: %+v", resp.TLS)
 	}
 
 	// 2. Pure-PQ MLKEM1024 + ML-DSA-65 mTLS succeeds over ZAP listener.
@@ -292,17 +290,25 @@ func TestPQTLSListenersEnforceMLKEMAndMLDSAOnZAPAndHTTPS(t *testing.T) {
 		t.Fatalf("ZAP /v1/health = %d %s", zresp.StatusCode(), zresp.Body())
 	}
 
-	// 3. Classical P-256 / X25519 / NIST P-curve hybrid MUST be rejected (zero P-256).
-	classicalCfg := zapClientTLS.Clone()
-	classicalCfg.CurvePreferences = []tls.CurveID{
-		tls.CurveP256, tls.CurveP384, tls.CurveP521, tls.X25519,
-		tls.SecP256r1MLKEM768, tls.SecP384r1MLKEM1024,
-	}
-	for _, target := range []string{zapAddr, httpsAddr} {
-		cc, err := tls.DialWithDialer(&net.Dialer{Timeout: 3 * time.Second}, "tcp", target, classicalCfg)
-		if err == nil {
-			_ = cc.Close()
-			t.Fatalf("classical P-256/hybrid handshake unexpectedly succeeded against %s", target)
+	// 3. Classical curves AND hybrid curves (including X25519MLKEM768) MUST be rejected fail-closed.
+	for _, tc := range []struct {
+		name   string
+		curves []tls.CurveID
+	}{
+		{"hybrid_X25519MLKEM768", []tls.CurveID{tls.X25519MLKEM768}},
+		{"classical_and_pcurve_hybrids", []tls.CurveID{
+			tls.CurveP256, tls.CurveP384, tls.CurveP521, tls.X25519,
+			tls.SecP256r1MLKEM768, tls.SecP384r1MLKEM1024,
+		}},
+	} {
+		downgradeCfg := zapClientTLS.Clone()
+		downgradeCfg.CurvePreferences = tc.curves
+		for _, target := range []string{zapAddr, httpsAddr} {
+			cc, err := tls.DialWithDialer(&net.Dialer{Timeout: 3 * time.Second}, "tcp", target, downgradeCfg)
+			if err == nil {
+				_ = cc.Close()
+				t.Fatalf("%s handshake unexpectedly succeeded against %s", tc.name, target)
+			}
 		}
 	}
 

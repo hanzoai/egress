@@ -74,9 +74,9 @@ func registerPQTLSAddr(scheme, addr string, tlsCfg *tls.Config, cleanups *[]func
 	return full
 }
 
-// loadPQTLSServerConfig builds a fail-closed post-quantum TLS 1.3 server config:
+// loadPQTLSServerConfig builds a fail-closed pure post-quantum TLS 1.3 server config:
 //   - TLS 1.3 only (MinVersion = MaxVersion = VersionTLS13)
-//   - Key exchange: MLKEM1024 preferred, X25519MLKEM768 accepted; zero P-256 / classical curves
+//   - Key exchange: FIPS 203 MLKEM1024 exclusively (zero hybrid, zero classical curves)
 //   - Certificates: FIPS 204 ML-DSA (ML-DSA-44/65/87) required on server chain,
 //     and on CA + client chains when caFile is provided for mTLS.
 func loadPQTLSServerConfig(certFile, keyFile, caFile string) (*tls.Config, error) {
@@ -104,7 +104,7 @@ func loadPQTLSServerConfig(certFile, keyFile, caFile string) (*tls.Config, error
 		Certificates:           []tls.Certificate{pair},
 		MinVersion:             tls.VersionTLS13,
 		MaxVersion:             tls.VersionTLS13,
-		CurvePreferences:       []tls.CurveID{tls.MLKEM1024, tls.X25519MLKEM768},
+		CurvePreferences:       []tls.CurveID{tls.MLKEM1024},
 		SessionTicketsDisabled: true,
 		NextProtos:             []string{zapStreamALPN, "zap-http/1"},
 	}
@@ -123,31 +123,7 @@ func loadPQTLSServerConfig(certFile, keyFile, caFile string) (*tls.Config, error
 		base.ClientAuth = tls.RequireAndVerifyClientCert
 	}
 
-	base.VerifyConnection = func(cs tls.ConnectionState) error {
-		if err := transport.VerifyPQTLSState(&cs); err != nil {
-			return err
-		}
-		if requireClientCert && len(cs.PeerCertificates) == 0 {
-			return fmt.Errorf("%w: missing client ML-DSA certificate", transport.ErrPurePQRequired)
-		}
-		for i, c := range cs.PeerCertificates {
-			if !transport.IsPQCert(c) {
-				return fmt.Errorf("%w: peer cert[%d] uses %v/%v, require ML-DSA",
-					transport.ErrPurePQRequired, i, c.PublicKeyAlgorithm, c.SignatureAlgorithm)
-			}
-		}
-		for ci, chain := range cs.VerifiedChains {
-			for i, c := range chain {
-				if !transport.IsPQCert(c) {
-					return fmt.Errorf("%w: verified chain[%d][%d] uses %v/%v, require ML-DSA",
-						transport.ErrPurePQRequired, ci, i, c.PublicKeyAlgorithm, c.SignatureAlgorithm)
-				}
-			}
-		}
-		return nil
-	}
-
-	return transport.PQTLSConfig(base), nil
+	return transport.PurePQTLSConfig(base), nil
 }
 
 func parsePQCertPool(pemBytes []byte) (*x509.CertPool, error) {
@@ -195,7 +171,7 @@ func (z *pqZAPServer) ListenAndServe() error {
 	if err != nil {
 		return err
 	}
-	ln := transport.WrapPQListener(rawLn, z.tlsCfg)
+	ln := transport.WrapPurePQListener(rawLn, z.tlsCfg)
 	legacyLn := newChanListener(rawLn.Addr())
 
 	z.mu.Lock()
@@ -411,7 +387,7 @@ func (h *pqHTTPServer) ListenAndServe() error {
 	if err != nil {
 		return err
 	}
-	return h.srv.Serve(transport.WrapPQListener(ln, h.tlsCfg))
+	return h.srv.Serve(transport.WrapPurePQListener(ln, h.tlsCfg))
 }
 
 func (h *pqHTTPServer) Close() error {
