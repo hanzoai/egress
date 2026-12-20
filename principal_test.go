@@ -208,3 +208,41 @@ func TestAPrincipalIsNeverRecoveredFromAnUngatedContext(t *testing.T) {
 		t.Fatalf("principalOf = %+v,%v", p, ok)
 	}
 }
+
+func TestVerifierMLDSA65(t *testing.T) {
+	pubPEM, privPEM, err := jwt.GenerateMLDSA65Keys()
+	if err != nil {
+		t.Fatalf("GenerateMLDSA65Keys: %v", err)
+	}
+	pqKey := jwt.Key{
+		Name:            "pq-mldsa65",
+		Certificate:     pubPEM,
+		PrivateKey:      privPEM,
+		CryptoAlgorithm: "MLDSA65",
+	}
+
+	raw := token(t, pqKey, nil)
+	v := verifier(t, pqKey)
+	p, err := v.Verify(context.Background(), "Bearer "+raw)
+	if err != nil {
+		t.Fatalf("Verify MLDSA65 token failed: %v", err)
+	}
+	if p.Org != "acme" || p.Name != "u-7" || p.Kind != Persons {
+		t.Fatalf("Verify MLDSA65 principal = %+v, want acme/users/u-7", p)
+	}
+
+	// Token signed by a different ML-DSA-65 key MUST be rejected fail-closed.
+	otherPub, otherPriv, err := jwt.GenerateMLDSA65Keys()
+	if err != nil {
+		t.Fatalf("GenerateMLDSA65Keys(other): %v", err)
+	}
+	otherKey := jwt.Key{
+		Name:            "pq-mldsa65",
+		Certificate:     otherPub,
+		PrivateKey:      otherPriv,
+		CryptoAlgorithm: "MLDSA65",
+	}
+	if _, err := v.Verify(context.Background(), "Bearer "+token(t, otherKey, nil)); !errors.Is(err, ErrAnonymous) {
+		t.Fatalf("forged MLDSA65 err = %v, want ErrAnonymous", err)
+	}
+}

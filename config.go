@@ -32,8 +32,8 @@ type Config struct {
 	// Empty means ZAP only.
 	HTTPListen string
 
-	// TLSCert, TLSKey, and optional TLSCA enable post-quantum TLS 1.3
-	// (MLKEM1024 / X25519MLKEM768 + FIPS 204 ML-DSA certificates; zero P-256)
+	// TLSCert, TLSKey, and optional TLSCA enable pure post-quantum TLS 1.3
+	// (FIPS 203 MLKEM1024 + FIPS 204 ML-DSA certificates; zero hybrid, zero classical)
 	// on the inbound ZAP and HTTP listeners. When TLSCA is also set, mTLS is
 	// enforced requiring a valid ML-DSA client certificate signed by TLSCA.
 	TLSCert string
