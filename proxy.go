@@ -9,14 +9,35 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"sync"
 	"time"
 
+	"zap-proto.io/go/transport"
+	zaphttp "zap-proto.io/http"
 	"zap-proto.io/zip"
 )
 
 // maxRouteResponseBody bounds buffered non-streaming upstream responses read
 // into memory for secret scrubbing.
 const maxRouteResponseBody = 16 << 20
+
+// zapDirectWriteBufSize keeps each flushed ZAP stream chunk + 9-byte stream
+// header strictly <= tlsMaxRecord (16 KiB) so transport.muxConn always takes
+// its non-blocking coalesced write-queue fast path.
+const zapDirectWriteBufSize = 16*1024 - 64
+
+var (
+	sseReaderPool = sync.Pool{
+		New: func() any {
+			return bufio.NewReaderSize(nil, 32*1024)
+		},
+	}
+	zapStreamWriterPool = sync.Pool{
+		New: func() any {
+			return bufio.NewWriterSize(nil, zapDirectWriteBufSize)
+		},
+	}
+)
 
 // hopByHopHeaders are stripped on both inbound and outbound hops per RFC 9110.
 var hopByHopHeaders = map[string]bool{
@@ -57,11 +78,12 @@ func (s *Server) route(c *zip.Ctx) error {
 	rawOrigPath := rawRequestPath(c)
 	rawQuery := string(c.Fiber().Request().URI().QueryString())
 	rawJWT := bearer(c.Header("Authorization"))
+	jn := newJWTNeedle(rawJWT)
 
 	p, ok := principalOf(c.Context())
 	wc, wcOK := workloadOf(c.Context())
 	if !ok || !wcOK {
-		s.emitAudit(AuditRecord{
+		s.emitAuditPrepared(AuditRecord{
 			CallerSub: "anonymous",
 			Principal: "anonymous",
 			RouteID:   clip(routeID),
@@ -72,23 +94,24 @@ func (s *Server) route(c *zip.Ctx) error {
 			Decision:  "deny",
 			Reason:    "not identified",
 			RunID:     runID,
-		}, rawJWT)
+		}, nil, jn)
 		return zip.ErrUnauthorized("not identified")
 	}
 
+	redactedPrincipal := p.redacted()
 	sub := wc.Subject
 	if sub == "" {
-		sub = p.redacted()
+		sub = redactedPrincipal
 	}
 
-	deny := func(status int, targetHost, pathVal, reason string, secrets ...string) error {
-		s.emitAudit(AuditRecord{
+	deny := func(status int, targetHost, pathVal, reason string, sc *SecretScrubber) error {
+		s.emitAuditPrepared(AuditRecord{
 			CallerSub:      sub,
 			ServiceAccount: wc.ServiceAccount,
 			RepositoryID:   wc.RepositoryID,
 			Actor:          wc.Actor(),
 			Org:            p.Org,
-			Principal:      p.redacted(),
+			Principal:      redactedPrincipal,
 			JTI:            wc.JTI,
 			RouteID:        clip(routeID),
 			TargetHost:     targetHost,
@@ -99,7 +122,7 @@ func (s *Server) route(c *zip.Ctx) error {
 			Decision:       "deny",
 			Reason:         reason,
 			RunID:          runID,
-		}, append(secrets, rawJWT)...)
+		}, sc, jn)
 		return zip.Errorf(status, "%s", reason)
 	}
 
@@ -108,56 +131,50 @@ func (s *Server) route(c *zip.Ctx) error {
 	// smuggle traversal segments past Fiber's router.
 	prefix := "/v1/route/" + routeID
 	if routeID == "" || !segment(routeID) || !strings.HasPrefix(rawOrigPath, prefix) {
-		return deny(http.StatusForbidden, "", rawOrigPath, ErrPathDenied.Error())
+		return deny(http.StatusForbidden, "", rawOrigPath, ErrPathDenied.Error(), nil)
 	}
 	rawSubpath := strings.TrimPrefix(rawOrigPath, prefix)
 	if rawSubpath == "" {
 		rawSubpath = "/"
 	} else if !strings.HasPrefix(rawSubpath, "/") {
-		return deny(http.StatusForbidden, "", rawOrigPath, ErrPathDenied.Error())
+		return deny(http.StatusForbidden, "", rawOrigPath, ErrPathDenied.Error(), nil)
 	}
 
 	cr, found := s.policy.Route(routeID)
 	if !found {
-		return deny(http.StatusForbidden, "", rawSubpath, ErrRouteNotFound.Error())
+		return deny(http.StatusForbidden, "", rawSubpath, ErrRouteNotFound.Error(), nil)
 	}
 	targetHost := cr.Policy.TargetHost
 
 	decodedPath, rawNormPath, err := cr.Authorize(wc, method, rawSubpath)
 	if err != nil {
-		return deny(http.StatusForbidden, targetHost, rawSubpath, err.Error())
+		return deny(http.StatusForbidden, targetHost, rawSubpath, err.Error(), nil)
 	}
 
-	breaker := s.breaker("route:" + routeID)
+	breaker := cr.breaker
 	if !breaker.Allow() {
-		return deny(http.StatusServiceUnavailable, targetHost, decodedPath, "upstream circuit open")
+		return deny(http.StatusServiceUnavailable, targetHost, decodedPath, "upstream circuit open", nil)
 	}
 
-	release, admitted := s.acquireCall(p)
+	lease, admitted := s.acquireCallLease(p)
 	if !admitted {
-		return deny(http.StatusTooManyRequests, targetHost, decodedPath, "too many calls in flight")
+		return deny(http.StatusTooManyRequests, targetHost, decodedPath, "too many calls in flight", nil)
 	}
 	held := true
 	defer func() {
 		if held {
-			release()
+			lease.release()
 		}
 	}()
 
-	_, secret, err := cr.ring.Acquire(c.Context())
+	_, prep, err := cr.ring.AcquirePrepared(c.Context(), cr.Policy.InjectFormat)
 	if err != nil {
 		if errors.Is(err, ErrKeyRingExhausted) {
-			return deny(http.StatusTooManyRequests, targetHost, decodedPath, err.Error())
+			return deny(http.StatusTooManyRequests, targetHost, decodedPath, err.Error(), nil)
 		}
-		return deny(http.StatusForbidden, targetHost, decodedPath, "credential unavailable")
+		return deny(http.StatusForbidden, targetHost, decodedPath, "credential unavailable", nil)
 	}
-
-	injected, err := formatSecret(cr.Policy.InjectFormat, secret)
-	if err != nil {
-		return deny(http.StatusInternalServerError, targetHost, decodedPath, "credential format error", secret)
-	}
-
-	secretForms := buildSecretForms(secret, injected)
+	scrubber := prep.Scrubber
 
 	targetURL := &url.URL{
 		Scheme:   "https",
@@ -170,7 +187,7 @@ func (s *Server) route(c *zip.Ctx) error {
 	}
 
 	var bodyReader io.Reader
-	if bodyBytes := bytes.Clone(c.Body()); len(bodyBytes) > 0 {
+	if bodyBytes := c.Body(); len(bodyBytes) > 0 {
 		bodyReader = bytes.NewReader(bodyBytes)
 	}
 
@@ -178,7 +195,7 @@ func (s *Server) route(c *zip.Ctx) error {
 	req, err := http.NewRequestWithContext(ctx, method, targetURL.String(), bodyReader)
 	if err != nil {
 		cancel()
-		return deny(http.StatusBadRequest, targetHost, decodedPath, "could not build upstream request", secret)
+		return deny(http.StatusBadRequest, targetHost, decodedPath, "could not build upstream request", scrubber)
 	}
 
 	// Hard host pinning: NEVER trust caller Host, X-Forwarded-Host, or URL.
@@ -187,10 +204,14 @@ func (s *Server) route(c *zip.Ctx) error {
 	// Build outbound headers strictly from scratch: caller Authorization,
 	// Proxy-Authorization, Host, X-Forwarded-*, Cookie, and hop-by-hop headers
 	// are NEVER copied.
-	for _, h := range []string{"Content-Type", "Accept", "User-Agent"} {
-		if v := strings.TrimSpace(c.Header(h)); v != "" {
-			req.Header.Set(h, v)
-		}
+	if v := strings.TrimSpace(c.Header("Content-Type")); v != "" {
+		req.Header.Set("Content-Type", v)
+	}
+	if v := strings.TrimSpace(c.Header("Accept")); v != "" {
+		req.Header.Set("Accept", v)
+	}
+	if v := strings.TrimSpace(c.Header("User-Agent")); v != "" {
+		req.Header.Set("User-Agent", v)
 	}
 	for _, h := range cr.forwardHeaders {
 		if v := strings.TrimSpace(c.Header(h)); v != "" {
@@ -199,7 +220,7 @@ func (s *Server) route(c *zip.Ctx) error {
 	}
 
 	// Inject the sealed KMS credential strictly at the outbound TLS boundary.
-	req.Header.Set(cr.Policy.InjectHeader, injected)
+	req.Header.Set(cr.Policy.InjectHeader, prep.Injected)
 
 	// Always enforce blockRedirects on a shallow client copy so no caller or
 	// transport customization can ever follow a 3xx redirect.
@@ -210,8 +231,8 @@ func (s *Server) route(c *zip.Ctx) error {
 	if err != nil {
 		cancel()
 		breaker.Report(err, 0)
-		cleanErr := scrubText(err.Error(), secretForms, rawJWT)
-		return deny(http.StatusBadGateway, targetHost, decodedPath, cleanErr, secret)
+		cleanErr := scrubber.ScrubString(err.Error(), jn)
+		return deny(http.StatusBadGateway, targetHost, decodedPath, cleanErr, scrubber)
 	}
 	breaker.Report(nil, 0)
 
@@ -226,7 +247,7 @@ func (s *Server) route(c *zip.Ctx) error {
 			continue
 		}
 		for _, v := range vals {
-			cleanVal := scrubText(v, secretForms, rawJWT)
+			cleanVal := scrubber.ScrubString(v, jn)
 			c.Fiber().Append(k, cleanVal)
 		}
 	}
@@ -238,36 +259,16 @@ func (s *Server) route(c *zip.Ctx) error {
 	if strings.Contains(strings.ToLower(ct), "text/event-stream") && statusCode < 400 {
 		c.SetHeader("Cache-Control", "no-cache")
 		c.Status(statusCode)
-		held = false
 		upBody := resp.Body
-		return c.SendStreamWriter(func(w *bufio.Writer) {
-			defer release()
-			defer cancel()
-			defer func() { _ = upBody.Close() }()
 
-			reader := bufio.NewReaderSize(upBody, 32*1024)
-			for {
-				line, rerr := reader.ReadString('\n')
-				if len(line) > 0 {
-					cleanLine := scrubText(line, secretForms, rawJWT)
-					if _, werr := w.WriteString(cleanLine); werr != nil {
-						break
-					}
-					if ferr := w.Flush(); ferr != nil {
-						break
-					}
-				}
-				if rerr != nil {
-					break
-				}
-			}
-			s.emitAudit(AuditRecord{
+		emitAllowAudit := func() {
+			s.emitAuditPrepared(AuditRecord{
 				CallerSub:      sub,
 				ServiceAccount: wc.ServiceAccount,
 				RepositoryID:   wc.RepositoryID,
 				Actor:          wc.Actor(),
 				Org:            p.Org,
-				Principal:      p.redacted(),
+				Principal:      redactedPrincipal,
 				JTI:            wc.JTI,
 				RouteID:        routeID,
 				TargetHost:     targetHost,
@@ -277,7 +278,45 @@ func (s *Server) route(c *zip.Ctx) error {
 				LatencyMS:      time.Since(started).Milliseconds(),
 				Decision:       "allow",
 				RunID:          runID,
-			}, secret, rawJWT)
+			}, scrubber, jn)
+		}
+
+		// Direct ZAP stream fast path: bypass fasthttp.SendStreamWriter's
+		// io.Pipe + extra goroutine hop completely by writing straight into
+		// the Pure-PQ transport.Stream via a pooled 16 KiB-aligned bufio.Writer.
+		if fctx := c.Fiber().RequestCtx(); fctx != nil {
+			if rawStream, ok := fctx.UserValue(zapDirectStreamKey).(transport.Stream); ok && rawStream != nil {
+				defer cancel()
+				defer func() { _ = upBody.Close() }()
+
+				head, herr := zaphttp.MarshalResponseHead(&fctx.Response)
+				if herr != nil {
+					return herr
+				}
+				fctx.SetUserValue(zapDirectStreamDoneKey, true)
+				if serr := rawStream.Send(head); serr != nil {
+					emitAllowAudit()
+					return nil
+				}
+				cw := muxStreamChunkWriter{s: rawStream}
+				zw := zapStreamWriterPool.Get().(*bufio.Writer)
+				zw.Reset(&cw)
+				streamScrubbedSSE(upBody, zw, scrubber, jn)
+				zw.Reset(nil)
+				zapStreamWriterPool.Put(zw)
+				emitAllowAudit()
+				return nil
+			}
+		}
+
+		held = false
+		return c.SendStreamWriter(func(w *bufio.Writer) {
+			defer lease.release()
+			defer cancel()
+			defer func() { _ = upBody.Close() }()
+
+			streamScrubbedSSE(upBody, w, scrubber, jn)
+			emitAllowAudit()
 		})
 	}
 
@@ -287,27 +326,27 @@ func (s *Server) route(c *zip.Ctx) error {
 
 	rawBody, readErr := io.ReadAll(io.LimitReader(resp.Body, maxRouteResponseBody+1))
 	if readErr != nil {
-		cleanErr := scrubText(readErr.Error(), secretForms, rawJWT)
-		return deny(http.StatusBadGateway, targetHost, decodedPath, cleanErr, secret)
+		cleanErr := scrubber.ScrubString(readErr.Error(), jn)
+		return deny(http.StatusBadGateway, targetHost, decodedPath, cleanErr, scrubber)
 	}
 	if len(rawBody) > maxRouteResponseBody {
-		return deny(http.StatusBadGateway, targetHost, decodedPath, "upstream response exceeded size limit", secret)
+		return deny(http.StatusBadGateway, targetHost, decodedPath, "upstream response exceeded size limit", scrubber)
 	}
 
 	var outBody []byte
 	if statusCode >= 400 || isTextualContentType(ct) {
-		outBody = []byte(scrubText(string(rawBody), secretForms, rawJWT))
+		outBody = scrubber.ScrubBytes(rawBody, nil, jn)
 	} else {
-		outBody = scrubExactBytes(rawBody, secretForms, rawJWT)
+		outBody = scrubber.ScrubExactBytes(rawBody, jn)
 	}
 
-	s.emitAudit(AuditRecord{
+	s.emitAuditPrepared(AuditRecord{
 		CallerSub:      sub,
 		ServiceAccount: wc.ServiceAccount,
 		RepositoryID:   wc.RepositoryID,
 		Actor:          wc.Actor(),
 		Org:            p.Org,
-		Principal:      p.redacted(),
+		Principal:      redactedPrincipal,
 		JTI:            wc.JTI,
 		RouteID:        routeID,
 		TargetHost:     targetHost,
@@ -317,13 +356,64 @@ func (s *Server) route(c *zip.Ctx) error {
 		LatencyMS:      time.Since(started).Milliseconds(),
 		Decision:       "allow",
 		RunID:          runID,
-	}, secret, rawJWT)
+	}, scrubber, jn)
 
 	return c.Bytes(statusCode, outBody)
 }
 
+// streamScrubbedSSE reads SSE lines from upBody using a pooled 32 KiB
+// bufio.Reader (zero-alloc ReadSlice('\n') fast path with ErrBufferFull
+// fallback for >32 KiB lines), scrubs each line with sc and jn, and flushes w
+// only when the reader buffer drains (eliminating redundant blank-line double
+// flushes with zero added TTFT/ITL latency).
+func streamScrubbedSSE(upBody io.Reader, w *bufio.Writer, sc *SecretScrubber, jn jwtNeedle) {
+	reader := sseReaderPool.Get().(*bufio.Reader)
+	reader.Reset(upBody)
+	defer func() {
+		reader.Reset(nil)
+		sseReaderPool.Put(reader)
+	}()
+
+	var scratch []byte
+	var longLine []byte
+
+	for {
+		line, rerr := reader.ReadSlice('\n')
+		if errors.Is(rerr, bufio.ErrBufferFull) {
+			longLine = append(longLine[:0], line...)
+			for errors.Is(rerr, bufio.ErrBufferFull) {
+				line, rerr = reader.ReadSlice('\n')
+				longLine = append(longLine, line...)
+			}
+			line = longLine
+		}
+		if len(line) > 0 {
+			clean := sc.ScrubBytes(line, scratch[:0], jn)
+			if len(clean) > 0 && &clean[0] != &line[0] {
+				scratch = clean
+			}
+			if _, werr := w.Write(clean); werr != nil {
+				return
+			}
+			if reader.Buffered() == 0 {
+				if ferr := w.Flush(); ferr != nil {
+					return
+				}
+			}
+		}
+		if rerr != nil {
+			break
+		}
+	}
+	_ = w.Flush()
+}
+
 func (s *Server) emitAudit(rec AuditRecord, secrets ...string) {
 	s.audit.Write(s.log, rec, secrets...)
+}
+
+func (s *Server) emitAuditPrepared(rec AuditRecord, sc *SecretScrubber, jn jwtNeedle) {
+	s.audit.WriteWithScrubber(s.log, rec, sc, jn)
 }
 
 // rawRequestPath returns the raw, unnormalized request path from fasthttp
@@ -380,10 +470,14 @@ func scrubText(text string, secretForms []string, rawJWT string) string {
 		text = redact(text, secretForms)
 	}
 	if rawJWT != "" {
-		text = strings.ReplaceAll(text, rawJWT, "[redacted]")
-		if parts := strings.Split(rawJWT, "."); len(parts) == 3 {
-			if len(parts[2]) >= 16 {
-				text = strings.ReplaceAll(text, parts[2], "[redacted]")
+		jn := newJWTNeedle(rawJWT)
+		if len(jn.full) > 0 && len(text) >= len(jn.full) && strings.Contains(text, rawJWT) {
+			text = strings.ReplaceAll(text, rawJWT, "[redacted]")
+		}
+		if len(jn.sig) >= 16 && len(text) >= len(jn.sig) {
+			sigStr := string(jn.sig)
+			if strings.Contains(text, sigStr) {
+				text = strings.ReplaceAll(text, sigStr, "[redacted]")
 			}
 		}
 	}
@@ -396,11 +490,17 @@ func scrubExactBytes(raw []byte, secretForms []string, rawJWT string) []byte {
 	out := raw
 	for _, f := range secretForms {
 		if len(f) > 0 {
-			out = bytes.ReplaceAll(out, []byte(f), []byte("[redacted]"))
+			fb := unsafeStringBytes(f)
+			if len(out) >= len(fb) && bytes.Contains(out, fb) {
+				out = bytes.ReplaceAll(out, fb, redactedBytes)
+			}
 		}
 	}
 	if rawJWT != "" {
-		out = bytes.ReplaceAll(out, []byte(rawJWT), []byte("[redacted]"))
+		jb := unsafeStringBytes(rawJWT)
+		if len(out) >= len(jb) && bytes.Contains(out, jb) {
+			out = bytes.ReplaceAll(out, jb, redactedBytes)
+		}
 	}
 	return out
 }

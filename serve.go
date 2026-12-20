@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"hanzo.ai/ai/proxy"
@@ -126,6 +127,18 @@ func New(cfg Config, store Secrets, log *slog.Logger) (*Server, error) {
 		}
 		ver.SetHTTPClient(&http.Client{Timeout: 10 * time.Second, Transport: pqZAPClient})
 	}
+	maxInflight := cfg.Inflight
+	if maxInflight <= 0 {
+		maxInflight = inflight
+	}
+	maxInflightOrg := cfg.InflightOrg
+	if maxInflightOrg <= 0 {
+		maxInflightOrg = inflightOrg
+	}
+	maxInflightWho := cfg.InflightWho
+	if maxInflightWho <= 0 {
+		maxInflightWho = inflightWho
+	}
 	s := &Server{
 		cfg:            cfg,
 		verify:         ver,
@@ -133,14 +146,14 @@ func New(cfg Config, store Secrets, log *slog.Logger) (*Server, error) {
 		secretCache:    secretCache,
 		policy:         compiledPolicy,
 		audit:          auditLog,
-		limiter:        &limiter{rpm: cfg.RPM, seen: map[string]*window{}},
+		limiter:        newLimiter(cfg.RPM),
 		circuits:       circuits{by: map[string]*middleware.Breaker{}},
 		pqZAPClient:    pqZAPClient,
 		tlsCfg:         tlsCfg,
 		log:            log,
 		room:           make(chan struct{}, room),
-		calls:          make(chan struct{}, inflight),
-		flights:        newFlights(inflight, inflightOrg, inflightWho),
+		calls:          make(chan struct{}, maxInflight),
+		flights:        newFlights(maxInflight, maxInflightOrg, maxInflightWho),
 		sessionFlights: newFlights(room, roomOrg, roomWho),
 		lookup:         reachable,
 	}
@@ -293,8 +306,10 @@ func (s *Server) listenAddrs() ([]string, func()) {
 // App exposes the router so a test can drive it without a socket.
 func (s *Server) App() *zip.App { return s.app }
 
-// Close wipes the in-memory sealed secret cache and closes any open audit log.
+// Close wipes the in-memory sealed secret cache, clears the verified-token
+// cache, and closes any open audit log.
 func (s *Server) Close() error {
+	s.verify.Close()
 	s.secretCache.Purge()
 	s.pqZAPClient.CloseIdleConnections()
 	return s.audit.Close()
@@ -557,36 +572,67 @@ func (s *Server) health(ctx context.Context, _ *Nothing) (*Ready, error) {
 	return &Ready{Ready: true}, nil
 }
 
-// limiter caps calls per principal over a fixed window.
-//
-// It is written here rather than imported, which is worth saying plainly: the
-// gateway's edge package measures traffic but never admits or refuses it, and
-// the one importable limiter in the estate is a route handler keyed by default
-// on a header this service must not trust. What is imported instead is the
-// circuit breaker, which is a real reusable Allow/Report pair.
-type limiter struct {
-	rpm  int
+// limiter caps calls per principal over a fixed window, sharded across 64
+// buckets to avoid global mutex serialization at high concurrency.
+const shardCount = 64
+
+type limiterShard struct {
 	mu   sync.Mutex
 	seen map[string]*window
 }
 
+type limiter struct {
+	rpm    int
+	shards [shardCount]limiterShard
+}
+
 type window struct {
 	n     int
-	until time.Time
+	until int64 // unix nanos
+}
+
+func newLimiter(rpm int) *limiter {
+	l := &limiter{rpm: rpm}
+	for i := range l.shards {
+		l.shards[i].seen = make(map[string]*window, 16)
+	}
+	return l
+}
+
+func shardIndex(key string) uint64 {
+	// FNV-1a 64-bit inline over string bytes (zero allocations).
+	const (
+		offset64 = 14695981039346656037
+		prime64  = 1099511628211
+	)
+	var h uint64 = offset64
+	for i := 0; i < len(key); i++ {
+		h ^= uint64(key[i])
+		h *= prime64
+	}
+	return h & (shardCount - 1)
 }
 
 // admit reports whether one more call is within the ceiling.
 func (l *limiter) admit(key string) bool {
-	now := time.Now()
-	l.mu.Lock()
-	defer l.mu.Unlock()
+	now := time.Now().UnixNano()
+	sh := &l.shards[shardIndex(key)]
+	sh.mu.Lock()
+	defer sh.mu.Unlock()
 
-	w, ok := l.seen[key]
-	if !ok || now.After(w.until) {
-		if len(l.seen) >= 4096 {
-			l.sweep(now)
+	if sh.seen == nil {
+		sh.seen = make(map[string]*window, 16)
+	}
+	w, ok := sh.seen[key]
+	if !ok || now > w.until {
+		if len(sh.seen) >= 64 {
+			for k, ew := range sh.seen {
+				if now > ew.until {
+					delete(sh.seen, k)
+				}
+			}
 		}
-		l.seen[key] = &window{n: 1, until: now.Add(time.Minute)}
+		sh.seen[key] = &window{n: 1, until: now + int64(time.Minute)}
 		return true
 	}
 	if w.n >= l.rpm {
@@ -596,39 +642,109 @@ func (l *limiter) admit(key string) bool {
 	return true
 }
 
-// sweep drops windows that have closed, so a process that has served many
-// principals does not hold a row for each of them forever.
-func (l *limiter) sweep(now time.Time) {
-	for key, w := range l.seen {
-		if now.After(w.until) {
-			delete(l.seen, key)
-		}
-	}
+// flights bounds concurrent in-flight operations across three tiers:
+//  1. total replica capacity (lock-free atomic counter)
+//  2. per-organization capacity (64-way sharded)
+//  3. per-workload/principal capacity (64-way sharded)
+type flightShard struct {
+	mu     sync.Mutex
+	counts map[string]int
 }
 
-// flights bounds concurrent in-flight operations across three tiers:
-//  1. total replica capacity
-//  2. per-organization capacity (so one noisy or malicious tenant cannot starve others)
-//  3. per-workload/principal capacity (so one runaway agent cannot starve its org)
 type flights struct {
-	total  int
+	total  int64
 	perOrg int
 	perWho int
 
-	mu     sync.Mutex
-	active int
-	byOrg  map[string]int
-	byWho  map[string]int
+	active    atomic.Int64
+	orgShards [shardCount]flightShard
+	whoShards [shardCount]flightShard
 }
 
 func newFlights(total, perOrg, perWho int) *flights {
-	return &flights{
-		total:  total,
+	f := &flights{
+		total:  int64(total),
 		perOrg: perOrg,
 		perWho: perWho,
-		byOrg:  map[string]int{},
-		byWho:  map[string]int{},
 	}
+	for i := range f.orgShards {
+		f.orgShards[i].counts = make(map[string]int, 8)
+		f.whoShards[i].counts = make(map[string]int, 8)
+	}
+	return f
+}
+
+func (f *flights) acquireRaw(org, who string) bool {
+	if f == nil {
+		return true
+	}
+	if f.total > 0 {
+		for {
+			cur := f.active.Load()
+			if cur >= f.total {
+				return false
+			}
+			if f.active.CompareAndSwap(cur, cur+1) {
+				break
+			}
+		}
+	} else {
+		f.active.Add(1)
+	}
+
+	orgSh := &f.orgShards[shardIndex(org)]
+	orgSh.mu.Lock()
+	if f.perOrg > 0 && orgSh.counts[org] >= f.perOrg {
+		orgSh.mu.Unlock()
+		f.active.Add(-1)
+		return false
+	}
+	orgSh.counts[org]++
+	orgSh.mu.Unlock()
+
+	whoSh := &f.whoShards[shardIndex(who)]
+	whoSh.mu.Lock()
+	if f.perWho > 0 && whoSh.counts[who] >= f.perWho {
+		whoSh.mu.Unlock()
+		orgSh.mu.Lock()
+		if orgSh.counts[org] <= 1 {
+			delete(orgSh.counts, org)
+		} else {
+			orgSh.counts[org]--
+		}
+		orgSh.mu.Unlock()
+		f.active.Add(-1)
+		return false
+	}
+	whoSh.counts[who]++
+	whoSh.mu.Unlock()
+
+	return true
+}
+
+func (f *flights) releaseRaw(org, who string) {
+	if f == nil {
+		return
+	}
+	whoSh := &f.whoShards[shardIndex(who)]
+	whoSh.mu.Lock()
+	if whoSh.counts[who] <= 1 {
+		delete(whoSh.counts, who)
+	} else {
+		whoSh.counts[who]--
+	}
+	whoSh.mu.Unlock()
+
+	orgSh := &f.orgShards[shardIndex(org)]
+	orgSh.mu.Lock()
+	if orgSh.counts[org] <= 1 {
+		delete(orgSh.counts, org)
+	} else {
+		orgSh.counts[org]--
+	}
+	orgSh.mu.Unlock()
+
+	f.active.Add(-1)
 }
 
 // acquire reserves one in-flight slot across all three tiers and returns an
@@ -638,34 +754,13 @@ func (f *flights) acquire(p Principal) (func(), bool) {
 		return func() {}, true
 	}
 	who := p.who()
-	f.mu.Lock()
-	if (f.total > 0 && f.active >= f.total) ||
-		(f.perOrg > 0 && f.byOrg[p.Org] >= f.perOrg) ||
-		(f.perWho > 0 && f.byWho[who] >= f.perWho) {
-		f.mu.Unlock()
+	if !f.acquireRaw(p.Org, who) {
 		return nil, false
 	}
-	f.active++
-	f.byOrg[p.Org]++
-	f.byWho[who]++
-	f.mu.Unlock()
-
 	var once sync.Once
 	return func() {
 		once.Do(func() {
-			f.mu.Lock()
-			f.active--
-			if f.byOrg[p.Org] <= 1 {
-				delete(f.byOrg, p.Org)
-			} else {
-				f.byOrg[p.Org]--
-			}
-			if f.byWho[who] <= 1 {
-				delete(f.byWho, who)
-			} else {
-				f.byWho[who]--
-			}
-			f.mu.Unlock()
+			f.releaseRaw(p.Org, who)
 		})
 	}, true
 }

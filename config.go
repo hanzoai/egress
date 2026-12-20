@@ -105,6 +105,13 @@ type Config struct {
 	// RPM is how many calls one principal may make per minute.
 	RPM int
 
+	// Inflight, InflightOrg, and InflightWho bound concurrent in-flight
+	// upstream calls across the replica, per organization, and per workload /
+	// principal. Zero values use the defaults (512 / 64 / 16).
+	Inflight    int
+	InflightOrg int
+	InflightWho int
+
 	// Deadline bounds one upstream call.
 	Deadline time.Duration
 
@@ -175,6 +182,9 @@ func (c *Config) Flags(fs *flag.FlagSet) {
 	fs.StringVar(&c.ClientID, "client-id", env("EGRESS_CLIENT_ID", ""), "machine identity for the http transport")
 	fs.StringVar(&c.Postgres, "postgres", env("EGRESS_POSTGRES", ""), "address to broker postgres sessions on, /path/.s.PGSQL.5432 or host:port")
 	fs.IntVar(&c.RPM, "rpm", envInt("EGRESS_RPM", 600), "calls per minute per principal")
+	fs.IntVar(&c.Inflight, "inflight", envInt("EGRESS_INFLIGHT", inflight), "max concurrent in-flight upstream calls per replica")
+	fs.IntVar(&c.InflightOrg, "inflight-org", envInt("EGRESS_INFLIGHT_ORG", inflightOrg), "max concurrent in-flight upstream calls per organization")
+	fs.IntVar(&c.InflightWho, "inflight-who", envInt("EGRESS_INFLIGHT_WHO", inflightWho), "max concurrent in-flight upstream calls per principal")
 	fs.DurationVar(&c.Deadline, "deadline", envDuration("EGRESS_DEADLINE", 5*time.Minute), "upstream call deadline")
 	fs.StringVar(&c.PolicyFile, "policy", env("EGRESS_POLICY_FILE", ""), "optional YAML/JSON declarative route policy file")
 	fs.DurationVar(&c.SecretTTL, "secret-ttl", envDuration("EGRESS_SECRET_TTL", DefaultSecretTTL), "in-memory TTL for sealed KMS secrets on policy routes")
@@ -218,6 +228,9 @@ func (c *Config) Check() error {
 	}
 	if c.RPM <= 0 || c.Deadline <= 0 {
 		return errors.New("egress: rpm and deadline must be positive")
+	}
+	if c.Inflight < 0 || c.InflightOrg < 0 || c.InflightWho < 0 {
+		return errors.New("egress: inflight limits must not be negative")
 	}
 	if len(c.unreadable) > 0 {
 		return fmt.Errorf("egress: EGRESS_URLS wants provider=url, got %s", strings.Join(c.unreadable, ", "))

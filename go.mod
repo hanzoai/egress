@@ -3,6 +3,8 @@ module github.com/hanzoai/egress
 go 1.27.1
 
 require (
+	github.com/go-jose/go-jose/v4 v4.1.4
+	github.com/golang-jwt/jwt/v5 v5.3.1
 	github.com/hanzoai/egress/spend v0.1.0
 	github.com/hanzoai/jwt v1.0.1
 	github.com/jackc/pgx/v5 v5.11.0
@@ -11,6 +13,7 @@ require (
 	golang.org/x/sys v0.47.0
 	hanzo.ai/ai v1.833.395
 	hanzo.ai/kms/sdk/go v1.1.10
+	lux.network/crypto v1.20.18
 	lux.network/keys v1.4.5
 	lux.network/kms v1.12.29
 	zap-proto.io/go v1.9.10
@@ -63,14 +66,12 @@ require (
 	github.com/go-git/go-billy/v5 v5.9.0 // indirect
 	github.com/go-git/go-git/v5 v5.19.1 // indirect
 	github.com/go-ini/ini v1.67.0 // indirect
-	github.com/go-jose/go-jose/v4 v4.1.4 // indirect
 	github.com/go-logr/logr v1.4.3 // indirect
 	github.com/go-logr/stdr v1.2.2 // indirect
 	github.com/go-ole/go-ole v1.3.0 // indirect
 	github.com/gofiber/schema v1.7.1 // indirect
 	github.com/gofiber/utils/v2 v2.0.4 // indirect
 	github.com/golang-jwt/jwt/v4 v4.5.2 // indirect
-	github.com/golang-jwt/jwt/v5 v5.3.1 // indirect
 	github.com/golang/groupcache v0.0.0-20241129210726-2c02b8208cf8 // indirect
 	github.com/google/flatbuffers v25.12.19+incompatible // indirect
 	github.com/google/uuid v1.6.1-0.20241114170450-2d3c2a9cc518 // indirect
@@ -158,7 +159,6 @@ require (
 	lux.network/cache v1.3.7 // indirect
 	lux.network/constants v1.6.7 // indirect
 	lux.network/container v0.2.8 // indirect
-	lux.network/crypto v1.20.18 // indirect
 	lux.network/geth v1.20.7 // indirect
 	lux.network/go-bip32 v1.1.3 // indirect
 	lux.network/go-bip39 v1.2.2 // indirect

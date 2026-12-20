@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"go.yaml.in/yaml/v3"
+	"zap-proto.io/zip/middleware"
 )
 
 // Policy evaluation errors. All policy refusals map to 403 Forbidden before
@@ -214,6 +215,7 @@ type CompiledRoute struct {
 	methods        map[string]bool
 	forwardHeaders []string
 	ring           *KeyRing
+	breaker        *middleware.Breaker
 }
 
 // CompiledPolicy indexes all validated routes by ID.
@@ -479,6 +481,7 @@ func compileRoute(r RoutePolicy, cache *SecretCache) (*CompiledRoute, error) {
 		methods:        methods,
 		forwardHeaders: fwd,
 		ring:           NewKeyRing(cache, r.SecretRefs, r.KeyRPM, r.SecretTTL),
+		breaker:        middleware.NewBreaker(middleware.BreakerConfig{}),
 	}, nil
 }
 

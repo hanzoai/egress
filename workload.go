@@ -1,15 +1,19 @@
 package egress
 
 import (
+	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
+	gojwt "github.com/golang-jwt/jwt/v5"
 	"github.com/hanzoai/jwt"
 )
 
@@ -76,35 +80,60 @@ func (w WorkloadClaims) HasAudience(aud string) bool {
 	return false
 }
 
-// issuerSource holds an additional trusted OIDC issuer and its JWKS cache.
+// issuerSource holds an additional trusted OIDC issuer and its parsed JWKS cache.
 type issuerSource struct {
-	issuers []string
-	ttl     time.Duration
-	fetch   func(context.Context) ([]byte, error)
+	issuers  []string
+	ttl      time.Duration
+	fetch    func(context.Context) ([]byte, error)
+	onRotate func()
 
-	mu   sync.Mutex
-	keys []byte
-	at   time.Time
+	ks atomic.Pointer[parsedKeySet]
+	mu sync.Mutex
 }
 
-func (s *issuerSource) keySet(ctx context.Context) ([]byte, error) {
+func (s *issuerSource) parsedKeySet(ctx context.Context) (*parsedKeySet, error) {
+	if ks := s.ks.Load(); ks != nil && time.Since(ks.fetchedAt) < s.ttl {
+		return ks, nil
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.keys != nil && time.Since(s.at) < s.ttl {
-		return s.keys, nil
+	if ks := s.ks.Load(); ks != nil && time.Since(ks.fetchedAt) < s.ttl {
+		return ks, nil
 	}
+	prev := s.ks.Load()
 	keys, err := s.fetch(ctx)
 	if err != nil || len(keys) == 0 {
-		if s.keys != nil {
-			return s.keys, nil
+		if prev != nil {
+			return prev, nil
 		}
 		if err == nil {
 			err = errors.New("empty key set")
 		}
 		return nil, err
 	}
-	s.keys, s.at = keys, time.Now()
-	return s.keys, nil
+	now := time.Now()
+	if prev != nil && bytes.Equal(prev.raw, keys) {
+		refreshed := &parsedKeySet{
+			byKid:     prev.byKid,
+			all:       prev.all,
+			raw:       prev.raw,
+			fetchedAt: now,
+		}
+		s.ks.Store(refreshed)
+		return refreshed, nil
+	}
+	parsed, err := parseJWKS(keys, now)
+	if err != nil {
+		if prev != nil {
+			return prev, nil
+		}
+		return nil, err
+	}
+	s.ks.Store(parsed)
+	if prev != nil && s.onRotate != nil {
+		s.onRotate()
+	}
+	return parsed, nil
 }
 
 // AddIssuer registers an additional trusted OIDC issuer whose JWKS is fetched
@@ -124,13 +153,16 @@ func (v *Verifier) AddIssuer(issuer, jwksURL string) {
 			}
 		}
 		v.issuers = append(v.issuers, issuer)
+		v.rebuildIssuerSnapshotLocked()
 		return
 	}
 	v.extra = append(v.extra, &issuerSource{
-		issuers: trustedIssuers(issuer),
-		ttl:     v.ttl,
-		fetch:   func(ctx context.Context) ([]byte, error) { return getWith(ctx, v.client(), jwksURL) },
+		issuers:  trustedIssuers(issuer),
+		ttl:      v.ttl,
+		fetch:    func(ctx context.Context) ([]byte, error) { return getWith(ctx, v.client(), jwksURL) },
+		onRotate: v.tokenCache.InvalidateAll,
 	})
+	v.rebuildIssuerSnapshotLocked()
 }
 
 // AddIssuerKeys registers an additional trusted OIDC issuer backed by a custom
@@ -143,10 +175,208 @@ func (v *Verifier) AddIssuerKeys(issuer string, fetch func(context.Context) ([]b
 	v.mu.Lock()
 	defer v.mu.Unlock()
 	v.extra = append(v.extra, &issuerSource{
-		issuers: trustedIssuers(issuer),
-		ttl:     v.ttl,
-		fetch:   fetch,
+		issuers:  trustedIssuers(issuer),
+		ttl:      v.ttl,
+		fetch:    fetch,
+		onRotate: v.tokenCache.InvalidateAll,
 	})
+	v.rebuildIssuerSnapshotLocked()
+}
+
+// verifiedTokenCache is a bounded 64-shard LRU cache keyed strictly by
+// SHA-256(rawJWT) so raw bearer tokens are never retained in cache memory.
+// Entries expire at min(30s, verifierTTL, tokenExp) and are invalidated on
+// JWKS key rotation, algorithm policy change, or Verifier.Close().
+const (
+	tokenCacheShards    = 64
+	tokenCachePerShard  = 128 // 64 * 128 = 8,192 max cached tokens
+	maxTokenCacheTTL    = 30 * time.Second
+)
+
+type tokenCacheEntry struct {
+	key        [32]byte
+	p          Principal
+	wc         WorkloadClaims
+	cacheUntil int64 // unix nanos
+	gen        uint64
+	prev, next *tokenCacheEntry
+}
+
+type tokenCacheShard struct {
+	mu    sync.Mutex
+	items map[[32]byte]*tokenCacheEntry
+	head  *tokenCacheEntry // most recently used
+	tail  *tokenCacheEntry // least recently used
+}
+
+type verifiedTokenCache struct {
+	gen    atomic.Uint64
+	shards [tokenCacheShards]tokenCacheShard
+}
+
+func newVerifiedTokenCache() *verifiedTokenCache {
+	c := &verifiedTokenCache{}
+	for i := range c.shards {
+		c.shards[i].items = make(map[[32]byte]*tokenCacheEntry, 16)
+	}
+	return c
+}
+
+func (c *verifiedTokenCache) Get(key [32]byte, nowNano int64) (Principal, WorkloadClaims, bool) {
+	if c == nil {
+		return Principal{}, WorkloadClaims{}, false
+	}
+	gen := c.gen.Load()
+	sh := &c.shards[key[0]&(tokenCacheShards-1)]
+	sh.mu.Lock()
+	ent, ok := sh.items[key]
+	if !ok {
+		sh.mu.Unlock()
+		return Principal{}, WorkloadClaims{}, false
+	}
+	if ent.gen != gen || nowNano >= ent.cacheUntil {
+		sh.removeLocked(ent)
+		delete(sh.items, key)
+		sh.mu.Unlock()
+		return Principal{}, WorkloadClaims{}, false
+	}
+	sh.moveToFrontLocked(ent)
+	p, wc := ent.p, ent.wc
+	sh.mu.Unlock()
+	return p, wc, true
+}
+
+func (c *verifiedTokenCache) Put(key [32]byte, p Principal, wc WorkloadClaims, cacheUntil int64) {
+	if c == nil {
+		return
+	}
+	gen := c.gen.Load()
+	sh := &c.shards[key[0]&(tokenCacheShards-1)]
+	sh.mu.Lock()
+	if ent, ok := sh.items[key]; ok {
+		ent.p = p
+		ent.wc = wc
+		ent.cacheUntil = cacheUntil
+		ent.gen = gen
+		sh.moveToFrontLocked(ent)
+		sh.mu.Unlock()
+		return
+	}
+	if len(sh.items) >= tokenCachePerShard && sh.tail != nil {
+		evict := sh.tail
+		sh.removeLocked(evict)
+		delete(sh.items, evict.key)
+	}
+	ent := &tokenCacheEntry{
+		key:        key,
+		p:          p,
+		wc:         wc,
+		cacheUntil: cacheUntil,
+		gen:        gen,
+	}
+	sh.items[key] = ent
+	sh.pushFrontLocked(ent)
+	sh.mu.Unlock()
+}
+
+func (c *verifiedTokenCache) InvalidateAll() {
+	if c == nil {
+		return
+	}
+	c.gen.Add(1)
+	for i := range c.shards {
+		sh := &c.shards[i]
+		sh.mu.Lock()
+		clear(sh.items)
+		sh.head = nil
+		sh.tail = nil
+		sh.mu.Unlock()
+	}
+}
+
+func (s *tokenCacheShard) pushFrontLocked(e *tokenCacheEntry) {
+	e.prev = nil
+	e.next = s.head
+	if s.head != nil {
+		s.head.prev = e
+	} else {
+		s.tail = e
+	}
+	s.head = e
+}
+
+func (s *tokenCacheShard) removeLocked(e *tokenCacheEntry) {
+	if e.prev != nil {
+		e.prev.next = e.next
+	} else {
+		s.head = e.next
+	}
+	if e.next != nil {
+		e.next.prev = e.prev
+	} else {
+		s.tail = e.prev
+	}
+	e.prev = nil
+	e.next = nil
+}
+
+func (s *tokenCacheShard) moveToFrontLocked(e *tokenCacheEntry) {
+	if s.head == e {
+		return
+	}
+	s.removeLocked(e)
+	s.pushFrontLocked(e)
+}
+
+const algMLDSA65 = "MLDSA65"
+
+var (
+	pqOnlyValidMethods = []string{algMLDSA65}
+	legacyValidMethods = []string{algMLDSA65, "RS256", "RS384", "RS512", "ES256", "ES384", "ES512", "PS256", "PS384", "PS512"}
+)
+
+// verifiedClaims decodes both standard Hanzo jwt.Claims and workload/CI claims
+// in a single JSON unmarshal pass during cryptographic JWT verification.
+type verifiedClaims struct {
+	jwt.Claims
+	Org               string `json:"org,omitempty"`
+	ServiceAccount    string `json:"service_account,omitempty"`
+	RepositoryID      string `json:"repository_id,omitempty"`
+	RepositoryOwnerID string `json:"repository_owner_id,omitempty"`
+	JobWorkflowRef    string `json:"job_workflow_ref,omitempty"`
+	JobWorkflowSHA    string `json:"job_workflow_sha,omitempty"`
+	Ref               string `json:"ref,omitempty"`
+	Environment       string `json:"environment,omitempty"`
+	EventName         string `json:"event_name,omitempty"`
+}
+
+func (vc *verifiedClaims) toWorkloadClaims() WorkloadClaims {
+	wc := WorkloadClaims{
+		Issuer:            vc.Issuer,
+		Subject:           vc.Subject,
+		Org:               vc.Org,
+		ServiceAccount:    vc.ServiceAccount,
+		RepositoryID:      vc.RepositoryID,
+		RepositoryOwnerID: vc.RepositoryOwnerID,
+		JobWorkflowRef:    vc.JobWorkflowRef,
+		JobWorkflowSHA:    vc.JobWorkflowSHA,
+		Ref:               vc.Ref,
+		Environment:       vc.Environment,
+		EventName:         vc.EventName,
+		JTI:               vc.ID,
+		Type:              vc.Type,
+		Azp:               vc.Azp,
+	}
+	if vc.User != nil {
+		wc.Owner = vc.Owner
+	}
+	if vc.ExpiresAt != nil {
+		wc.ExpiresAt = vc.ExpiresAt.Time
+	}
+	if len(vc.Audience) > 0 {
+		wc.Audience = append([]string(nil), vc.Audience...)
+	}
+	return wc
 }
 
 // VerifyIdentity validates a bearer JWT (person, program, or short-lived
@@ -163,30 +393,48 @@ func (v *Verifier) VerifyIdentity(ctx context.Context, authorization string) (Pr
 		return Principal{}, WorkloadClaims{}, ErrAnonymous
 	}
 
-	claims, err := v.verifyToken(ctx, raw)
+	// Fast path: check bounded sharded LRU verified-token cache by SHA-256(raw).
+	var cacheKey [32]byte
+	canCache := v.ttl > 0
+	var nowNano int64
+	if canCache {
+		cacheKey = sha256.Sum256(unsafeStringBytes(raw))
+		nowNano = time.Now().UnixNano()
+		if p, wc, ok := v.tokenCache.Get(cacheKey, nowNano); ok {
+			return p, wc, nil
+		}
+	}
+
+	vc, err := v.verifyToken(ctx, raw)
 	if err != nil {
 		return Principal{}, WorkloadClaims{}, err
 	}
 
-	wc, err := decodeVerifiedWorkloadClaims(raw, claims)
+	wc := vc.toWorkloadClaims()
+
+	// Standard Hanzo IAM person or program identity, or short-lived workload identity.
+	p, err := identify(&vc.Claims)
 	if err != nil {
-		return Principal{}, WorkloadClaims{}, ErrAnonymous
+		p, err = identifyWorkload(wc)
+		if err != nil {
+			return Principal{}, WorkloadClaims{}, ErrAnonymous
+		}
+	}
+	p.precomputeKeys()
+
+	if canCache && !p.Until.IsZero() {
+		ttl := min(maxTokenCacheTTL, v.ttl)
+		cacheUntil := time.Now().Add(ttl)
+		if p.Until.Before(cacheUntil) {
+			cacheUntil = p.Until
+		}
+		if untilNano := cacheUntil.UnixNano(); untilNano > nowNano {
+			v.tokenCache.Put(cacheKey, p, wc, untilNano)
+		}
 	}
 
-	// Standard Hanzo IAM person or program identity.
-	if p, err := identify(claims); err == nil {
-		return p, wc, nil
-	}
-
-	// Short-lived IAM / SPIFFE / CI workload identity.
-	if p, err := identifyWorkload(wc); err == nil {
-		return p, wc, nil
-	}
-
-	return Principal{}, WorkloadClaims{}, ErrAnonymous
+	return p, wc, nil
 }
-
-const algMLDSA65 = "MLDSA65"
 
 // jwtHeaderAlg returns the JOSE "alg" header field from a compact JWS string.
 func jwtHeaderAlg(raw string) string {
@@ -207,137 +455,117 @@ func jwtHeaderAlg(raw string) string {
 	return hdr.Alg
 }
 
-func (v *Verifier) verifyToken(ctx context.Context, raw string) (*jwt.Claims, error) {
+// peekJWTIssuer reads the unverified `iss` claim strictly to route to the
+// matching trusted issuerSource on cache miss; cryptographic verification
+// subsequently enforces exact issuer match against that source's trusted list.
+func peekJWTIssuer(raw string) string {
+	dot1 := strings.IndexByte(raw, '.')
+	if dot1 <= 0 {
+		return ""
+	}
+	rest := raw[dot1+1:]
+	dot2 := strings.IndexByte(rest, '.')
+	if dot2 <= 0 {
+		return ""
+	}
+	payload, err := base64.RawURLEncoding.DecodeString(rest[:dot2])
+	if err != nil {
+		return ""
+	}
+	var peek struct {
+		Iss string `json:"iss"`
+	}
+	if err := json.Unmarshal(payload, &peek); err != nil {
+		return ""
+	}
+	return peek.Iss
+}
+
+func (v *Verifier) parseWithKeySet(raw string, ks *parsedKeySet, allowedIssuers map[string]struct{}, singleIssuer string) (*verifiedClaims, error) {
+	validMethods := pqOnlyValidMethods
+	if v.allowLegacyClassical.Load() {
+		validMethods = legacyValidMethods
+	}
+	opts := []gojwt.ParserOption{
+		gojwt.WithValidMethods(validMethods),
+		gojwt.WithAudience(v.audience),
+		gojwt.WithExpirationRequired(),
+	}
+	if singleIssuer != "" {
+		opts = append(opts, gojwt.WithIssuer(singleIssuer))
+	}
+	vc := &verifiedClaims{}
+	tok, err := gojwt.ParseWithClaims(raw, vc, ks.keyfunc, opts...)
+	if err != nil || tok == nil || !tok.Valid {
+		return nil, ErrAnonymous
+	}
+	if singleIssuer == "" {
+		if _, ok := allowedIssuers[vc.Issuer]; !ok {
+			return nil, ErrAnonymous
+		}
+	}
+	return vc, nil
+}
+
+func (v *Verifier) verifyToken(ctx context.Context, raw string) (*verifiedClaims, error) {
 	if !v.allowLegacyClassical.Load() && jwtHeaderAlg(raw) != algMLDSA65 {
 		return nil, ErrAnonymous
 	}
-	keys, primaryErr := v.keySet(ctx)
-	if primaryErr == nil {
-		v.mu.Lock()
-		issuers := append([]string(nil), v.issuers...)
-		v.mu.Unlock()
-		for _, iss := range issuers {
-			c, err := jwt.ParseJWKS(raw, keys,
-				jwt.WithIssuer(iss),
-				jwt.WithAudience(v.audience),
-				jwt.WithExpiryRequired(),
-			)
-			if err == nil && c != nil {
-				return c, nil
+
+	snap := v.issSnap.Load()
+	if snap == nil {
+		return nil, ErrAnonymous
+	}
+
+	// Fast path: only primary issuers configured (common production case).
+	// Verifies ONCE against the cached parsed *parsedKeySet and checks exact
+	// iss membership in snap.primary (never double-verifies hanzo.ai tokens).
+	if !snap.hasExtra {
+		ks, err := v.parsedPrimaryKeySet(ctx)
+		if err != nil {
+			return nil, fmt.Errorf("%w: keys unavailable", ErrAnonymous)
+		}
+		return v.parseWithKeySet(raw, ks, snap.primary, "")
+	}
+
+	// Multi-issuer path: dispatch directly by peeked `iss` claim so tokens for
+	// extra OIDC issuers never waste a primary verify attempt and vice versa.
+	peekedIss := peekJWTIssuer(raw)
+	anyKeys := false
+
+	if _, isPrimary := snap.primary[peekedIss]; isPrimary {
+		ks, err := v.parsedPrimaryKeySet(ctx)
+		if err == nil {
+			anyKeys = true
+			if vc, verr := v.parseWithKeySet(raw, ks, snap.primary, peekedIss); verr == nil {
+				return vc, nil
 			}
 		}
 	}
 
-	v.mu.Lock()
-	extras := append([]*issuerSource(nil), v.extra...)
-	v.mu.Unlock()
-
-	anyKeys := primaryErr == nil
-	for _, src := range extras {
-		ek, err := src.keySet(ctx)
-		if err != nil {
-			continue
-		}
-		anyKeys = true
-		for _, iss := range src.issuers {
-			c, err := jwt.ParseJWKS(raw, ek,
-				jwt.WithIssuer(iss),
-				jwt.WithAudience(v.audience),
-				jwt.WithExpiryRequired(),
-			)
-			if err == nil && c != nil {
-				return c, nil
+	if sources := snap.extras[peekedIss]; len(sources) > 0 {
+		for _, src := range sources {
+			ek, err := src.parsedKeySet(ctx)
+			if err != nil {
+				continue
+			}
+			anyKeys = true
+			if vc, verr := v.parseWithKeySet(raw, ek, nil, peekedIss); verr == nil {
+				return vc, nil
 			}
 		}
 	}
 
 	if !anyKeys {
+		// Ensure key-unavailability error semantics match when no key source could be fetched.
+		if _, err := v.parsedPrimaryKeySet(ctx); err == nil {
+			anyKeys = true
+		}
+	}
+	if !anyKeys {
 		return nil, fmt.Errorf("%w: keys unavailable", ErrAnonymous)
 	}
 	return nil, ErrAnonymous
-}
-
-// rawWorkloadPayload decodes JSON fields from the already signature-verified
-// JWT payload segment.
-type rawWorkloadPayload struct {
-	Issuer            string          `json:"iss"`
-	Audience          json.RawMessage `json:"aud"`
-	Subject           string          `json:"sub"`
-	Org               string          `json:"org"`
-	Owner             string          `json:"owner"`
-	ServiceAccount    string          `json:"service_account"`
-	RepositoryID      string          `json:"repository_id"`
-	RepositoryOwnerID string          `json:"repository_owner_id"`
-	JobWorkflowRef    string          `json:"job_workflow_ref"`
-	JobWorkflowSHA    string          `json:"job_workflow_sha"`
-	Ref               string          `json:"ref"`
-	Environment       string          `json:"environment"`
-	EventName         string          `json:"event_name"`
-	JTI               string          `json:"jti"`
-	Type              string          `json:"type"`
-	Azp               string          `json:"azp"`
-}
-
-func decodeVerifiedWorkloadClaims(raw string, verified *jwt.Claims) (WorkloadClaims, error) {
-	parts := strings.Split(raw, ".")
-	if len(parts) != 3 {
-		return WorkloadClaims{}, ErrAnonymous
-	}
-	payload, err := base64.RawURLEncoding.DecodeString(parts[1])
-	if err != nil {
-		return WorkloadClaims{}, ErrAnonymous
-	}
-	var rp rawWorkloadPayload
-	if err := json.Unmarshal(payload, &rp); err != nil {
-		return WorkloadClaims{}, ErrAnonymous
-	}
-
-	wc := WorkloadClaims{
-		Issuer:            rp.Issuer,
-		Subject:           rp.Subject,
-		Org:               rp.Org,
-		Owner:             rp.Owner,
-		ServiceAccount:    rp.ServiceAccount,
-		RepositoryID:      rp.RepositoryID,
-		RepositoryOwnerID: rp.RepositoryOwnerID,
-		JobWorkflowRef:    rp.JobWorkflowRef,
-		JobWorkflowSHA:    rp.JobWorkflowSHA,
-		Ref:               rp.Ref,
-		Environment:       rp.Environment,
-		EventName:         rp.EventName,
-		JTI:               rp.JTI,
-		Type:              rp.Type,
-		Azp:               rp.Azp,
-	}
-	if verified.ExpiresAt != nil {
-		wc.ExpiresAt = verified.ExpiresAt.Time
-	}
-	if len(verified.Audience) > 0 {
-		wc.Audience = append([]string(nil), verified.Audience...)
-	} else if len(rp.Audience) > 0 {
-		var single string
-		if err := json.Unmarshal(rp.Audience, &single); err == nil && single != "" {
-			wc.Audience = []string{single}
-		} else {
-			var list []string
-			if err := json.Unmarshal(rp.Audience, &list); err == nil {
-				wc.Audience = list
-			}
-		}
-	}
-	if wc.Issuer == "" {
-		wc.Issuer = verified.Issuer
-	}
-	if wc.Subject == "" {
-		wc.Subject = verified.Subject
-	}
-	if wc.JTI == "" {
-		wc.JTI = verified.ID
-	}
-	if wc.Owner == "" && verified.User != nil {
-		wc.Owner = verified.Owner
-	}
-	return wc, nil
 }
 
 // identifyWorkload constructs a Principal for a verified workload or CI OIDC
