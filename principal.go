@@ -1,9 +1,12 @@
 package egress
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -14,7 +17,10 @@ import (
 	"sync/atomic"
 	"time"
 
+	jose "github.com/go-jose/go-jose/v4"
+	gojwt "github.com/golang-jwt/jwt/v5"
 	"github.com/hanzoai/jwt"
+	"lux.network/crypto/mldsa"
 )
 
 // Principal is the identity a call spends under: the tenant that owns the
@@ -26,62 +32,55 @@ import (
 // tenant's.
 type Principal struct {
 	// Org is the tenant, the `owner` claim.
-	//
-	// It is read from that claim and from nowhere else. A program's subject
-	// reads `admin/hanzo-egress`, and the half before the slash is the org the
-	// APPLICATION ROW is filed under — the reserved `admin` org, for every
-	// application in the estate — while the tenant it acts for is `hanzo`.
-	// Splitting the subject to find a tenant therefore roots every program's
-	// credentials in the one org that means platform sudo.
 	Org string
-	// Kind is which of the two custody namespaces this principal lives in:
-	// [Persons] or [Programs].
-	//
-	// This is the whole defence against one principal reaching another's
-	// credentials, so it is worth saying why it is a namespace and not an
-	// encoding. A person and a program are named by different things — an
-	// opaque id, a client id — drawn from registries that never agreed to stay
-	// out of each other's way. Any scheme that flattens both into one path
-	// segment has to make them not collide, and the value that collides is one
-	// an attacker CHOOSES: register the account or the app whose name, once
-	// flattened, lands on the path already holding somebody's key.
-	//
-	// So they are not flattened. Each class gets its own namespace, spelled by
-	// one of two constants in this package. No claim reaches this field, so no
-	// name a caller picks can move it into the other class's half.
+	// Kind is which of the custody namespaces this principal lives in:
+	// [Persons], [Programs], or [Workloads].
 	Kind string
 	// Name is the principal within that namespace: an opaque subject for a
-	// person, a client id for a program. Both are unique to the issuer.
-	//
-	// For a person it is the subject, NOT the username. A username can be given
-	// up and taken by somebody else, and a custody path keyed on one would hand
-	// that somebody the previous holder's credentials.
+	// person, a client id for a program, or a workload identifier.
 	Name string
 	// Until is when the authorization that produced this principal stops being
 	// good — the token's own expiry, which the verifier requires.
-	//
-	// A call is over in seconds and never reaches this. A brokered session is
-	// not: it is held open, and without an end it outlives the token that
-	// opened it, so revoking an identity would close nothing that was already
-	// connected. It is not part of the identity, which is why nothing that
-	// compares two principals should read it; it is how long this one was
-	// vouched for.
 	Until time.Time
+
+	// Precomputed identity keys populated by VerifyIdentity (and cached in the
+	// verified-token LRU) to avoid repeated SHA-256 and string concatenation on
+	// every request. Left empty by identify() so struct literal equality holds.
+	redactedID string
+	whoKey     string
 }
 
 // who names one principal for a ceiling: the three fields that distinguish it,
 // and nothing a caller writes.
-func (p Principal) who() string { return p.Org + "/" + p.Kind + "/" + p.Name }
+func (p Principal) who() string {
+	if p.whoKey != "" {
+		return p.whoKey
+	}
+	return p.Org + "/" + p.Kind + "/" + p.Name
+}
 
 // redacted names one principal for an audit record: the custody namespace and a
 // deterministic SHA-256 digest prefix of the principal identifier, so every
 // permitted or denied call is attributable without logging raw subjects or tokens.
 func (p Principal) redacted() string {
+	if p.redactedID != "" {
+		return p.redactedID
+	}
 	if p.Kind == "" || p.Name == "" {
 		return "anonymous"
 	}
-	sum := sha256.Sum256([]byte(p.Name))
+	sum := sha256.Sum256(unsafeStringBytes(p.Name))
 	return p.Kind + "/" + hex.EncodeToString(sum[:6])
+}
+
+func (p *Principal) precomputeKeys() {
+	if p.Org != "" && p.Kind != "" && p.Name != "" {
+		p.whoKey = p.Org + "/" + p.Kind + "/" + p.Name
+	}
+	if p.Kind != "" && p.Name != "" {
+		sum := sha256.Sum256(unsafeStringBytes(p.Name))
+		p.redactedID = p.Kind + "/" + hex.EncodeToString(sum[:6])
+	}
 }
 
 // The two custody namespaces. They are constants rather than anything derived
@@ -99,6 +98,91 @@ const (
 // that legitimately holds one.
 var ErrAnonymous = errors.New("egress: caller is not identified")
 
+// parsedKeySet holds pre-parsed public verification keys from a JWKS document
+// (both FIPS 204 ML-DSA-65 and optional classical keys), swapped atomically on
+// JWKS refresh so hot-path verification never re-parses JSON or public keys.
+type parsedKeySet struct {
+	byKid     map[string]any
+	all       []any
+	raw       []byte
+	fetchedAt time.Time
+}
+
+func (s *parsedKeySet) keyfunc(t *gojwt.Token) (any, error) {
+	if kid, ok := t.Header["kid"].(string); ok && kid != "" {
+		if key, ok := s.byKid[kid]; ok {
+			return key, nil
+		}
+		return nil, fmt.Errorf("jwt: no key in JWKS matches kid %q", kid)
+	}
+	if len(s.all) == 1 {
+		return s.all[0], nil
+	}
+	return nil, fmt.Errorf("jwt: token has no kid and JWKS has %d keys", len(s.all))
+}
+
+func parseJWKS(jwksJSON []byte, fetchedAt time.Time) (*parsedKeySet, error) {
+	var raw struct {
+		Keys []json.RawMessage `json:"keys"`
+	}
+	if err := json.Unmarshal(jwksJSON, &raw); err != nil {
+		return nil, fmt.Errorf("jwt: parse JWKS: %w", err)
+	}
+
+	set := &parsedKeySet{
+		byKid:     make(map[string]any, len(raw.Keys)),
+		all:       make([]any, 0, len(raw.Keys)),
+		raw:       bytes.Clone(jwksJSON),
+		fetchedAt: fetchedAt,
+	}
+	for _, rk := range raw.Keys {
+		var head struct {
+			Kty string `json:"kty"`
+			Kid string `json:"kid"`
+		}
+		if err := json.Unmarshal(rk, &head); err != nil {
+			return nil, fmt.Errorf("jwt: parse JWKS entry: %w", err)
+		}
+
+		var pub any
+		if head.Kty == "MLDSA" {
+			var wk jwt.MLDSA65WebKey
+			if err := json.Unmarshal(rk, &wk); err != nil {
+				return nil, err
+			}
+			rawPub, err := base64.RawURLEncoding.DecodeString(wk.X)
+			if err != nil {
+				return nil, fmt.Errorf("jwt: decode MLDSA JWK: %w", err)
+			}
+			pk, err := mldsa.PublicKeyFromBytes(rawPub, mldsa.MLDSA65)
+			if err != nil {
+				return nil, err
+			}
+			pub = pk
+		} else {
+			var jwk jose.JSONWebKey
+			if err := json.Unmarshal(rk, &jwk); err != nil {
+				return nil, fmt.Errorf("jwt: parse JWK: %w", err)
+			}
+			pub = jwk.Key
+		}
+
+		if head.Kid != "" {
+			set.byKid[head.Kid] = pub
+		}
+		set.all = append(set.all, pub)
+	}
+	return set, nil
+}
+
+// issuerSnapshot is an immutable routing table mapping trusted issuer strings
+// to either the primary JWKS or an extra issuerSource.
+type issuerSnapshot struct {
+	primary  map[string]struct{}
+	extras   map[string][]*issuerSource
+	hasExtra bool
+}
+
 // Verifier turns a bearer token into the principal that will be spending. It
 // verifies against the issuer's published keys — egress checks IAM's signature,
 // it never mints or holds an identity of its own.
@@ -113,22 +197,55 @@ type Verifier struct {
 	httpClient           atomic.Pointer[http.Client]
 	allowLegacyClassical atomic.Bool
 
+	primaryKS  atomic.Pointer[parsedKeySet]
+	issSnap    atomic.Pointer[issuerSnapshot]
+	tokenCache *verifiedTokenCache
+
 	mu    sync.Mutex
-	keys  []byte
-	at    time.Time
 	extra []*issuerSource
 }
 
 // NewVerifier returns a Verifier that reads the issuer's key set from jwksURL
 // and holds it for ttl.
 func NewVerifier(issuer, audience, jwksURL string, ttl time.Duration) *Verifier {
+	issuers := trustedIssuers(issuer)
 	v := &Verifier{
-		issuers:  trustedIssuers(issuer),
-		audience: audience,
-		ttl:      ttl,
+		issuers:    issuers,
+		audience:   audience,
+		ttl:        ttl,
+		tokenCache: newVerifiedTokenCache(),
 	}
+	v.rebuildIssuerSnapshotLocked()
 	v.fetch = func(ctx context.Context) ([]byte, error) { return getWith(ctx, v.client(), jwksURL) }
 	return v
+}
+
+func (v *Verifier) rebuildIssuerSnapshotLocked() {
+	snap := &issuerSnapshot{
+		primary:  make(map[string]struct{}, len(v.issuers)),
+		hasExtra: len(v.extra) > 0,
+	}
+	for _, iss := range v.issuers {
+		snap.primary[iss] = struct{}{}
+	}
+	if len(v.extra) > 0 {
+		snap.extras = make(map[string][]*issuerSource, len(v.extra))
+		for _, src := range v.extra {
+			for _, iss := range src.issuers {
+				snap.extras[iss] = append(snap.extras[iss], src)
+			}
+		}
+	}
+	v.issSnap.Store(snap)
+}
+
+// Close clears the verified-token cache so no cached principal entries remain
+// after shutdown.
+func (v *Verifier) Close() {
+	if v == nil {
+		return
+	}
+	v.tokenCache.InvalidateAll()
 }
 
 // SetHTTPClient sets the HTTP client used to fetch JWKS documents (including
@@ -141,7 +258,9 @@ func (v *Verifier) SetHTTPClient(c *http.Client) {
 // algorithms (RS256/RS512/ES256/ES384/ES512) are accepted alongside FIPS 204
 // MLDSA65. Defaults to false (strict Pure-PQ MLDSA65 only).
 func (v *Verifier) SetAllowLegacyClassicalCrypto(allow bool) {
-	v.allowLegacyClassical.Store(allow)
+	if v.allowLegacyClassical.Swap(allow) != allow {
+		v.tokenCache.InvalidateAll()
+	}
 }
 
 func (v *Verifier) client() *http.Client {
@@ -175,13 +294,6 @@ func trustedIssuers(configured string) []string {
 }
 
 // identify reads the verified claims into the identity a call spends under.
-//
-// The class comes from the issuer's own `type`, which it resolves from the grant
-// it answered. Reading it rather than inferring it is the point: the inference
-// within reach here is the subject's shape, and a program's subject and a
-// person's take the SAME `owner/name` form whenever a token names an account
-// instead of its id. That inference files those people as programs, under a
-// namespace where an application's name is what addresses a credential.
 func identify(c *jwt.Claims) (Principal, error) {
 	p := Principal{Kind: Persons}
 	if c.ExpiresAt != nil {
@@ -189,54 +301,68 @@ func identify(c *jwt.Claims) (Principal, error) {
 	}
 	if c.User != nil {
 		p.Org = c.Owner
-		// The subject, or the `id` spelling of it from an issuer that mints
-		// that instead. Both name the same thing; neither is the username.
 		p.Name = c.Subject
 		if p.Name == "" {
 			p.Name = c.Id
 		}
 	}
 	if c.Type == jwt.Program {
-		// A program is addressed by the client id it authenticated as, which is
-		// how the issuer told it apart from every other client. Its subject
-		// carries the same name behind a slash it cannot be asked to lose.
 		p.Kind, p.Name = Programs, c.Azp
 	}
-	// The claims are signed, so this is not a check on the caller — it is a
-	// check on what may become a path segment. A credential's location must not
-	// depend on an issuer never emitting a slash. A person whose subject names
-	// the account rather than its id fails here, which is the right answer
-	// twice over: the slash would leave the tenant, and the username would move
-	// the credential the next time somebody else took the name.
 	if !segment(p.Org) || !segment(p.Name) {
 		return Principal{}, ErrAnonymous
 	}
 	return p, nil
 }
 
-// keySet returns the issuer's keys, refreshed at most once per ttl. A refresh
-// that fails keeps the keys already held: they are still the issuer's keys, and
-// refusing every call because a key endpoint blinked would be an outage we
-// inflicted on ourselves. Keys that were never fetched are a different case —
-// there is nothing to verify against, so the caller is anonymous.
-func (v *Verifier) keySet(ctx context.Context) ([]byte, error) {
+// parsedPrimaryKeySet returns the parsed primary JWKS, refreshed at most once
+// per ttl. Hot-path hits perform a single lock-free atomic pointer load.
+// A refresh that fails preserves previously held keys.
+func (v *Verifier) parsedPrimaryKeySet(ctx context.Context) (*parsedKeySet, error) {
+	if ks := v.primaryKS.Load(); ks != nil && time.Since(ks.fetchedAt) < v.ttl {
+		return ks, nil
+	}
+
 	v.mu.Lock()
 	defer v.mu.Unlock()
-	if v.keys != nil && time.Since(v.at) < v.ttl {
-		return v.keys, nil
+	if ks := v.primaryKS.Load(); ks != nil && time.Since(ks.fetchedAt) < v.ttl {
+		return ks, nil
 	}
+	prev := v.primaryKS.Load()
 	keys, err := v.fetch(ctx)
 	if err != nil || len(keys) == 0 {
-		if v.keys != nil {
-			return v.keys, nil
+		if prev != nil {
+			return prev, nil
 		}
 		if err == nil {
 			err = errors.New("empty key set")
 		}
 		return nil, err
 	}
-	v.keys, v.at = keys, time.Now()
-	return v.keys, nil
+	now := time.Now()
+	if prev != nil && bytes.Equal(prev.raw, keys) {
+		refreshed := &parsedKeySet{
+			byKid:     prev.byKid,
+			all:       prev.all,
+			raw:       prev.raw,
+			fetchedAt: now,
+		}
+		v.primaryKS.Store(refreshed)
+		return refreshed, nil
+	}
+	parsed, err := parseJWKS(keys, now)
+	if err != nil {
+		if prev != nil {
+			return prev, nil
+		}
+		return nil, err
+	}
+	v.primaryKS.Store(parsed)
+	if prev != nil {
+		// Key set rotated — invalidate cached verified tokens immediately.
+		v.tokenCache.InvalidateAll()
+	}
+	return parsed, nil
 }
 
 // bearer extracts the token from an Authorization header value.

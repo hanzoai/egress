@@ -123,24 +123,51 @@ func (s *Server) callDestination(rawProvider string) string {
 	return provider
 }
 
-// acquireCall reserves one in-flight call slot across the replica channel and
-// the per-org/per-workload flight table.
-func (s *Server) acquireCall(p Principal) (func(), bool) {
+// callLease holds one reserved in-flight call slot across s.calls and
+// s.flights with zero closure or sync.Once heap allocations.
+type callLease struct {
+	s   *Server
+	org string
+	who string
+	ok  bool
+}
+
+func (l *callLease) release() {
+	if !l.ok {
+		return
+	}
+	l.ok = false
+	l.s.flights.releaseRaw(l.org, l.who)
+	<-l.s.calls
+}
+
+// acquireCallLease reserves one in-flight call slot across the replica channel
+// and the sharded per-org/per-workload flight table without heap allocations.
+func (s *Server) acquireCallLease(p Principal) (callLease, bool) {
 	select {
 	case s.calls <- struct{}{}:
 	default:
-		return nil, false
+		return callLease{}, false
 	}
-	releaseFlight, ok := s.flights.acquire(p)
-	if !ok {
+	who := p.who()
+	if !s.flights.acquireRaw(p.Org, who) {
 		<-s.calls
+		return callLease{}, false
+	}
+	return callLease{s: s, org: p.Org, who: who, ok: true}, true
+}
+
+// acquireCall reserves one in-flight call slot across the replica channel and
+// the per-org/per-workload flight table.
+func (s *Server) acquireCall(p Principal) (func(), bool) {
+	lease, ok := s.acquireCallLease(p)
+	if !ok {
 		return nil, false
 	}
 	var once sync.Once
 	return func() {
 		once.Do(func() {
-			releaseFlight()
-			<-s.calls
+			lease.release()
 		})
 	}, true
 }

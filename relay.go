@@ -11,6 +11,8 @@ import (
 	"sync"
 	"time"
 
+	"zap-proto.io/go/transport"
+	zaphttp "zap-proto.io/http"
 	"zap-proto.io/zip"
 )
 
@@ -108,14 +110,14 @@ func (s *Server) relay(c *zip.Ctx) error {
 		return deny(dest, zip.Errorf(http.StatusServiceUnavailable, "egress: %s is not answering", rawProvider), "circuit open")
 	}
 
-	release, ok := s.acquireCall(p)
+	lease, ok := s.acquireCallLease(p)
 	if !ok {
 		return deny(dest, zip.Errorf(http.StatusTooManyRequests, "egress: too many calls in flight"), "too many calls in flight")
 	}
 	held := true
 	defer func() {
 		if held {
-			release()
+			lease.release()
 		}
 	}()
 
@@ -193,11 +195,54 @@ func (s *Server) relay(c *zip.Ctx) error {
 
 	// Hand body ownership, cancel, and inflight slot release to the stream
 	// writer so SSE chunks flush live and the slot is held until EOF.
-	held = false
 	upBody := resp.Body
 	statusCode := resp.StatusCode
+
+	// Direct ZAP stream fast path: bypass fasthttp's io.Pipe + extra goroutine.
+	if fctx := c.Fiber().RequestCtx(); fctx != nil {
+		if rawStream, ok := fctx.UserValue(zapDirectStreamKey).(transport.Stream); ok && rawStream != nil {
+			defer cancel()
+			defer func() { _ = upBody.Close() }()
+
+			head, herr := zaphttp.MarshalResponseHead(&fctx.Response)
+			if herr != nil {
+				return herr
+			}
+			fctx.SetUserValue(zapDirectStreamDoneKey, true)
+			if serr := rawStream.Send(head); serr != nil {
+				return nil
+			}
+			bp := relayCopyBufPool.Get().(*[]byte)
+			buf := *bp
+			defer relayCopyBufPool.Put(bp)
+			if len(buf) > zapDirectWriteBufSize {
+				buf = buf[:zapDirectWriteBufSize]
+			}
+			var total int64
+			for {
+				n, rerr := upBody.Read(buf)
+				if n > 0 {
+					total += int64(n)
+					if serr := rawStream.Send(buf[:n]); serr != nil {
+						break
+					}
+				}
+				if rerr != nil {
+					break
+				}
+			}
+			s.log.Info("spend",
+				"decision", "allow", "destination", dest, "run", runID,
+				"org", p.Org, "principal", p.redacted(), "kind", p.Kind,
+				"provider", rawProvider, "scope", scope, "path", clip(rawPath),
+				"status", statusCode, "bytes", total, "millis", time.Since(started).Milliseconds())
+			return nil
+		}
+	}
+
+	held = false
 	return c.SendStreamWriter(func(w *bufio.Writer) {
-		defer release()
+		defer lease.release()
 		defer cancel()
 		defer func() { _ = upBody.Close() }()
 

@@ -11,6 +11,7 @@ import (
 	"net"
 	"os"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/valyala/fasthttp"
@@ -20,10 +21,36 @@ import (
 )
 
 const (
-	schemeZAPPQTLS   = "egress-zap-pqtls"
-	schemeHTTPSPQTLS = "egress-https-pqtls"
-	zapStreamALPN    = "zap-stream/1"
+	schemeZAPPQTLS         = "egress-zap-pqtls"
+	schemeHTTPSPQTLS       = "egress-https-pqtls"
+	zapStreamALPN          = "zap-stream/1"
+	zapTCPBufBytes         = 4 << 20
+	zapDirectStreamKey     = "_egress_zap_stream"
+	zapDirectStreamDoneKey = "_egress_zap_stream_done"
 )
+
+func tuneTCPConn(nc net.Conn) {
+	tc, ok := nc.(*net.TCPConn)
+	if !ok {
+		return
+	}
+	_ = tc.SetNoDelay(true)
+	_ = tc.SetReadBuffer(zapTCPBufBytes)
+	_ = tc.SetWriteBuffer(zapTCPBufBytes)
+}
+
+type tcpTuningListener struct {
+	net.Listener
+}
+
+func (l tcpTuningListener) Accept() (net.Conn, error) {
+	c, err := l.Listener.Accept()
+	if err != nil {
+		return nil, err
+	}
+	tuneTCPConn(c)
+	return c, nil
+}
 
 var (
 	pqTransportOnce sync.Once
@@ -174,7 +201,7 @@ func (z *pqZAPServer) ListenAndServe() error {
 	if err != nil {
 		return err
 	}
-	ln := transport.WrapPurePQListener(rawLn, z.tlsCfg)
+	ln := transport.WrapPurePQListener(tcpTuningListener{Listener: rawLn}, z.tlsCfg)
 	legacyLn := newChanListener(rawLn.Addr())
 
 	z.mu.Lock()
@@ -221,12 +248,19 @@ func (z *pqZAPServer) dispatchConn(conn net.Conn, legacyLn *chanListener) {
 	_ = tc.SetDeadline(time.Time{})
 
 	if tc.ConnectionState().NegotiatedProtocol == zapStreamALPN {
-		mc := transport.NewStreamConn(tc, nil, z.streamHandler(tc))
+		var mcRef atomic.Pointer[transport.Conn]
+		mc := transport.NewStreamConn(tc, nil, z.streamHandler(tc, &mcRef))
+		mcRef.Store(&mc)
 		z.mu.Lock()
 		if z.closed {
 			z.mu.Unlock()
 			_ = mc.Close()
 			return
+		}
+		for existing := range z.muxConns {
+			if existing.IsClosed() {
+				delete(z.muxConns, existing)
+			}
 		}
 		z.muxConns[mc] = struct{}{}
 		z.mu.Unlock()
@@ -237,7 +271,7 @@ func (z *pqZAPServer) dispatchConn(conn net.Conn, legacyLn *chanListener) {
 	}
 }
 
-func (z *pqZAPServer) streamHandler(tc *tls.Conn) transport.StreamHandler {
+func (z *pqZAPServer) streamHandler(tc *tls.Conn, mcRef *atomic.Pointer[transport.Conn]) transport.StreamHandler {
 	return func(_ uint32, init []byte, s transport.Stream) {
 		ctx := muxCtxPool.Get().(*fasthttp.RequestCtx)
 		ctx.Init2(tc, nil, false)
@@ -250,6 +284,11 @@ func (z *pqZAPServer) streamHandler(tc *tls.Conn) transport.StreamHandler {
 			ctx.Response.Reset()
 			ctx.ResetUserValues()
 			muxCtxPool.Put(ctx)
+			if p := mcRef.Load(); p != nil && (*p).IsClosed() {
+				z.mu.Lock()
+				delete(z.muxConns, *p)
+				z.mu.Unlock()
+			}
 		}()
 
 		if err := zaphttp.UnmarshalRequest(init, &ctx.Request); err != nil {
@@ -263,6 +302,8 @@ func (z *pqZAPServer) streamHandler(tc *tls.Conn) transport.StreamHandler {
 			return
 		}
 
+		ctx.SetUserValue(zapDirectStreamKey, s)
+
 		func() {
 			defer func() {
 				if r := recover(); r != nil {
@@ -273,6 +314,10 @@ func (z *pqZAPServer) streamHandler(tc *tls.Conn) transport.StreamHandler {
 			}()
 			z.handler(ctx)
 		}()
+
+		if done, _ := ctx.UserValue(zapDirectStreamDoneKey).(bool); done {
+			return
+		}
 
 		if ctx.Response.IsBodyStream() {
 			head, err := zaphttp.MarshalResponseHead(&ctx.Response)
