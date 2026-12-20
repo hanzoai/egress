@@ -13,7 +13,7 @@ import (
 // `admin` is the reserved org every application is filed under — while `owner`
 // is the tenant the program acts for. The two disagreeing is the normal case,
 // not an edge one.
-func program(t *testing.T, key jwt.Key, client, org string) string {
+func program(t *testing.T, key testKey, client, org string) string {
 	t.Helper()
 	return token(t, key, func(c *jwt.Claims) {
 		c.Type = jwt.Program

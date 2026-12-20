@@ -10,7 +10,6 @@ import (
 	"testing"
 
 	"github.com/hanzoai/egress/spend"
-	"github.com/hanzoai/jwt"
 )
 
 // upstream stands in for a cloud API. It is served over TLS, because that is
@@ -35,7 +34,7 @@ func trust(s *Server, cfg *tls.Config) {
 }
 
 // fetched is one cloud call through the real router.
-func fetched(t *testing.T, s *Server, key jwt.Key, in spend.Fetch) (int, string) {
+func fetched(t *testing.T, s *Server, key testKey, in spend.Fetch) (int, string) {
 	t.Helper()
 	return ask(t, s, http.MethodPost, "/v1/fetch", token(t, key, nil), in)
 }
@@ -252,7 +251,7 @@ func TestAFetchWithNoCredentialIsRefused(t *testing.T) {
 func TestAFetchSpendsTheTenantsOwnKeyWhenThereIsOne(t *testing.T) {
 	s, key := serving(t, newStore(map[string]string{
 		ownRef(alice, "digitalocean", "default"): "dop_theirs",
-		orgRef(alice, "digitalocean", "default"):  "dop_ours",
+		orgRef(alice, "digitalocean", "default"): "dop_ours",
 	}), 100)
 
 	var saw string

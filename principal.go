@@ -3,8 +3,9 @@ package egress
 import (
 	"bytes"
 	"context"
+	"crypto/ecdsa"
+	"crypto/rsa"
 	"crypto/sha256"
-	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -20,7 +21,7 @@ import (
 	jose "github.com/go-jose/go-jose/v4"
 	gojwt "github.com/golang-jwt/jwt/v5"
 	"github.com/hanzoai/jwt"
-	"lux.network/crypto/mldsa"
+	"hanzo.ai/authz"
 )
 
 // Principal is the identity a call spends under: the tenant that owns the
@@ -99,28 +100,31 @@ const (
 var ErrAnonymous = errors.New("egress: caller is not identified")
 
 // parsedKeySet holds pre-parsed public verification keys from a JWKS document
-// (both FIPS 204 ML-DSA-65 and optional classical keys), swapped atomically on
-// JWKS refresh so hot-path verification never re-parses JSON or public keys.
+// (FIPS 204 ML-DSA-65 AKP keys and, while legacy classical acceptance exists,
+// RSA and EC keys), swapped atomically on JWKS refresh so hot-path verification
+// never re-parses JSON or public keys.
 type parsedKeySet struct {
 	byKid     map[string]any
-	all       []any
 	raw       []byte
 	fetchedAt time.Time
 }
 
+// keyfunc resolves the key a token's kid names. A token that names no kid is
+// refused rather than tried against every key in the set.
 func (s *parsedKeySet) keyfunc(t *gojwt.Token) (any, error) {
-	if kid, ok := t.Header["kid"].(string); ok && kid != "" {
-		if key, ok := s.byKid[kid]; ok {
-			return key, nil
-		}
-		return nil, fmt.Errorf("jwt: no key in JWKS matches kid %q", kid)
+	kid, _ := t.Header["kid"].(string)
+	if kid == "" {
+		return nil, errors.New("jwt: token names no key id")
 	}
-	if len(s.all) == 1 {
-		return s.all[0], nil
+	if key, ok := s.byKid[kid]; ok {
+		return key, nil
 	}
-	return nil, fmt.Errorf("jwt: token has no kid and JWKS has %d keys", len(s.all))
+	return nil, fmt.Errorf("jwt: no key in JWKS matches kid %q", kid)
 }
 
+// parseJWKS indexes the usable verification keys of a JWKS document by kid. An
+// entry that is not a well-formed key, or names no kid, is skipped without
+// denying the rest of the set; a set with no usable key is an error.
 func parseJWKS(jwksJSON []byte, fetchedAt time.Time) (*parsedKeySet, error) {
 	var raw struct {
 		Keys []json.RawMessage `json:"keys"`
@@ -131,7 +135,6 @@ func parseJWKS(jwksJSON []byte, fetchedAt time.Time) (*parsedKeySet, error) {
 
 	set := &parsedKeySet{
 		byKid:     make(map[string]any, len(raw.Keys)),
-		all:       make([]any, 0, len(raw.Keys)),
 		raw:       bytes.Clone(jwksJSON),
 		fetchedAt: fetchedAt,
 	}
@@ -140,37 +143,37 @@ func parseJWKS(jwksJSON []byte, fetchedAt time.Time) (*parsedKeySet, error) {
 			Kty string `json:"kty"`
 			Kid string `json:"kid"`
 		}
-		if err := json.Unmarshal(rk, &head); err != nil {
-			return nil, fmt.Errorf("jwt: parse JWKS entry: %w", err)
+		if err := json.Unmarshal(rk, &head); err != nil || head.Kid == "" {
+			continue
 		}
 
 		var pub any
-		if head.Kty == "MLDSA" {
-			var wk jwt.MLDSA65WebKey
-			if err := json.Unmarshal(rk, &wk); err != nil {
-				return nil, err
-			}
-			rawPub, err := base64.RawURLEncoding.DecodeString(wk.X)
+		if head.Kty == authz.KtyAKP {
+			jwk, err := authz.ParseJWK(rk)
 			if err != nil {
-				return nil, fmt.Errorf("jwt: decode MLDSA JWK: %w", err)
+				continue
 			}
-			pk, err := mldsa.PublicKeyFromBytes(rawPub, mldsa.MLDSA65)
+			pk, err := jwk.PublicKey()
 			if err != nil {
-				return nil, err
+				continue
 			}
 			pub = pk
 		} else {
 			var jwk jose.JSONWebKey
 			if err := json.Unmarshal(rk, &jwk); err != nil {
-				return nil, fmt.Errorf("jwt: parse JWK: %w", err)
+				continue
 			}
-			pub = jwk.Key
+			switch jwk.Key.(type) {
+			case *rsa.PublicKey, *ecdsa.PublicKey:
+				pub = jwk.Key
+			default:
+				continue
+			}
 		}
-
-		if head.Kid != "" {
-			set.byKid[head.Kid] = pub
-		}
-		set.all = append(set.all, pub)
+		set.byKid[head.Kid] = pub
+	}
+	if len(set.byKid) == 0 {
+		return nil, errors.New("jwt: JWKS publishes no usable signing key")
 	}
 	return set, nil
 }
@@ -256,7 +259,7 @@ func (v *Verifier) SetHTTPClient(c *http.Client) {
 
 // SetAllowLegacyClassicalCrypto controls whether classical JWT signing
 // algorithms (RS256/RS512/ES256/ES384/ES512) are accepted alongside FIPS 204
-// MLDSA65. Defaults to false (strict Pure-PQ MLDSA65 only).
+// ML-DSA-65. Defaults to false (strict Pure-PQ ML-DSA-65 only).
 func (v *Verifier) SetAllowLegacyClassicalCrypto(allow bool) {
 	if v.allowLegacyClassical.Swap(allow) != allow {
 		v.tokenCache.InvalidateAll()
@@ -343,7 +346,6 @@ func (v *Verifier) parsedPrimaryKeySet(ctx context.Context) (*parsedKeySet, erro
 	if prev != nil && bytes.Equal(prev.raw, keys) {
 		refreshed := &parsedKeySet{
 			byKid:     prev.byKid,
-			all:       prev.all,
 			raw:       prev.raw,
 			fetchedAt: now,
 		}

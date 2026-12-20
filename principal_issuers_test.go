@@ -14,7 +14,7 @@ import (
 // segment under hanzo.ai.
 func TestBothPlatformIssuersAreTrustedAndAnOrgsIsNot(t *testing.T) {
 	key := issuerKey(t)
-	set, err := jwt.BuildJWKS(key)
+	set, err := buildJWKS(key)
 	if err != nil {
 		t.Fatal(err)
 	}

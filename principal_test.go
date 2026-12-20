@@ -3,22 +3,21 @@ package egress
 import (
 	"bytes"
 	"context"
-	"crypto"
 	"crypto/ecdsa"
 	"crypto/elliptic"
+	"crypto/mldsa"
 	"crypto/rand"
 	"crypto/rsa"
-	"crypto/x509"
-	"crypto/x509/pkix"
-	"encoding/pem"
+	"encoding/json"
 	"errors"
 	"log/slog"
-	"math/big"
 	"strings"
 	"testing"
 	"time"
 
+	gojwt "github.com/golang-jwt/jwt/v5"
 	"github.com/hanzoai/jwt"
+	"hanzo.ai/authz"
 )
 
 const (
@@ -26,74 +25,20 @@ const (
 	audience = "hanzo-egress"
 )
 
-// issuerKey is a Pure-PQ FIPS 204 ML-DSA-65 signing key with a published key,
-// matching the strict Pure-PQ default.
-func issuerKey(t *testing.T) jwt.Key {
+// issuerKey is an ML-DSA-65 signing key with a published key, the signature
+// every token IAM issues carries.
+func issuerKey(t *testing.T) testKey {
 	t.Helper()
-	pubPEM, privPEM, err := jwt.GenerateMLDSA65Keys()
+	k, err := newTestKey("test")
 	if err != nil {
 		t.Fatal(err)
 	}
-	return jwt.Key{
-		Name:            "test",
-		Certificate:     pubPEM,
-		PrivateKey:      privPEM,
-		CryptoAlgorithm: "MLDSA65",
-	}
-}
-
-func classicalES256Key(t *testing.T) jwt.Key {
-	t.Helper()
-	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
-	if err != nil {
-		t.Fatal(err)
-	}
-	der, err := x509.MarshalECPrivateKey(priv)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return jwt.Key{
-		Name:            "test-es256",
-		Certificate:     cert(t, priv, &priv.PublicKey),
-		PrivateKey:      string(pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: der})),
-		CryptoAlgorithm: "ES256",
-	}
-}
-
-func classicalRS256Key(t *testing.T) jwt.Key {
-	t.Helper()
-	priv, err := rsa.GenerateKey(rand.Reader, 2048)
-	if err != nil {
-		t.Fatal(err)
-	}
-	der := x509.MarshalPKCS1PrivateKey(priv)
-	return jwt.Key{
-		Name:            "test-rs256",
-		Certificate:     cert(t, priv, &priv.PublicKey),
-		PrivateKey:      string(pem.EncodeToMemory(&pem.Block{Type: "RSA PRIVATE KEY", Bytes: der})),
-		CryptoAlgorithm: "RS256",
-	}
-}
-
-func cert(t *testing.T, signer crypto.Signer, pub any) string {
-	t.Helper()
-	tmpl := &x509.Certificate{
-		SerialNumber:          big.NewInt(1),
-		Subject:               pkix.Name{CommonName: "test"},
-		NotBefore:             time.Now().Add(-time.Hour),
-		NotAfter:              time.Now().Add(24 * time.Hour),
-		BasicConstraintsValid: true,
-	}
-	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, pub, signer)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}))
+	return k
 }
 
 // token mints an access token the way IAM does, so the verifier under test
 // meets the real claim shape.
-func token(t *testing.T, key jwt.Key, edit func(*jwt.Claims)) string {
+func token(t *testing.T, key testKey, edit func(*jwt.Claims)) string {
 	t.Helper()
 	now := time.Now()
 	claims := &jwt.Claims{
@@ -110,17 +55,13 @@ func token(t *testing.T, key jwt.Key, edit func(*jwt.Claims)) string {
 	if edit != nil {
 		edit(claims)
 	}
-	raw, err := jwt.Sign(key, claims)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return raw
+	return signedToken(t, key, claims)
 }
 
 // verifier returns a Verifier reading a key set held in memory.
-func verifier(t *testing.T, keys ...jwt.Key) *Verifier {
+func verifier(t *testing.T, keys ...testKey) *Verifier {
 	t.Helper()
-	set, err := jwt.BuildJWKS(keys...)
+	set, err := buildJWKS(keys...)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -198,7 +139,7 @@ func TestAnUnidentifiableCallerIsRefused(t *testing.T) {
 
 func TestKeysAlreadyHeldSurviveAnIssuerThatBlinks(t *testing.T) {
 	key := issuerKey(t)
-	set, err := jwt.BuildJWKS(key)
+	set, err := buildJWKS(key)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -243,68 +184,190 @@ func TestAPrincipalIsNeverRecoveredFromAnUngatedContext(t *testing.T) {
 }
 
 func TestVerifierMLDSA65(t *testing.T) {
-	pubPEM, privPEM, err := jwt.GenerateMLDSA65Keys()
-	if err != nil {
-		t.Fatalf("GenerateMLDSA65Keys: %v", err)
-	}
-	pqKey := jwt.Key{
-		Name:            "pq-mldsa65",
-		Certificate:     pubPEM,
-		PrivateKey:      privPEM,
-		CryptoAlgorithm: "MLDSA65",
-	}
-
-	raw := token(t, pqKey, nil)
+	pqKey := issuerKey(t)
 	v := verifier(t, pqKey)
-	p, err := v.Verify(context.Background(), "Bearer "+raw)
+
+	p, err := v.Verify(context.Background(), "Bearer "+token(t, pqKey, nil))
 	if err != nil {
-		t.Fatalf("Verify MLDSA65 token failed: %v", err)
+		t.Fatalf("Verify ML-DSA-65 token failed: %v", err)
 	}
 	if p.Org != "acme" || p.Name != "u-7" || p.Kind != Persons {
-		t.Fatalf("Verify MLDSA65 principal = %+v, want acme/users/u-7", p)
+		t.Fatalf("Verify ML-DSA-65 principal = %+v, want acme/users/u-7", p)
 	}
 
-	// Token signed by a different ML-DSA-65 key MUST be rejected fail-closed.
-	otherPub, otherPriv, err := jwt.GenerateMLDSA65Keys()
+	// A token signed by a different ML-DSA-65 key under the same kid is refused.
+	if _, err := v.Verify(context.Background(), "Bearer "+token(t, issuerKey(t), nil)); !errors.Is(err, ErrAnonymous) {
+		t.Fatalf("forged ML-DSA-65 err = %v, want ErrAnonymous", err)
+	}
+}
+
+// forged builds a token whose header, payload and signature the caller chose.
+func forged(t *testing.T, header map[string]any, claims map[string]any, sig []byte) string {
+	t.Helper()
+	h, err := json.Marshal(header)
 	if err != nil {
-		t.Fatalf("GenerateMLDSA65Keys(other): %v", err)
+		t.Fatal(err)
 	}
-	otherKey := jwt.Key{
-		Name:            "pq-mldsa65",
-		Certificate:     otherPub,
-		PrivateKey:      otherPriv,
-		CryptoAlgorithm: "MLDSA65",
+	c, err := json.Marshal(claims)
+	if err != nil {
+		t.Fatal(err)
 	}
-	if _, err := v.Verify(context.Background(), "Bearer "+token(t, otherKey, nil)); !errors.Is(err, ErrAnonymous) {
-		t.Fatalf("forged MLDSA65 err = %v, want ErrAnonymous", err)
+	return b64.EncodeToString(h) + "." + b64.EncodeToString(c) + "." + b64.EncodeToString(sig)
+}
+
+func goodClaims() map[string]any {
+	now := time.Now()
+	return map[string]any{
+		"iss": issuer, "sub": "u-7", "owner": "acme", "name": "alice",
+		"aud": []string{audience}, "iat": now.Unix(), "exp": now.Add(time.Hour).Unix(),
 	}
+}
+
+func TestVerifierRefusesWhatIsNotAStandardMLDSA65Token(t *testing.T) {
+	key := issuerKey(t)
+	v := verifier(t, key)
+	good := token(t, key, nil)
+	parts := strings.Split(good, ".")
+	sig, err := b64.DecodeString(parts[2])
+	if err != nil || len(sig) != mldsa.MLDSA65SignatureSize {
+		t.Fatalf("signature is %d bytes (err %v), want %d", len(sig), err, mldsa.MLDSA65SignatureSize)
+	}
+	ctxSig, err := key.sk.Sign(nil, []byte(parts[0]+"."+parts[1]), &mldsa.Options{Context: "x"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	tampered := goodClaims()
+	tampered["owner"] = "evil"
+	tamperedBody, _ := json.Marshal(tampered)
+
+	cases := map[string]string{
+		"tampered payload":        parts[0] + "." + b64.EncodeToString(tamperedBody) + "." + parts[2],
+		"short signature":         parts[0] + "." + parts[1] + "." + b64.EncodeToString(sig[:len(sig)-1]),
+		"long signature":          parts[0] + "." + parts[1] + "." + b64.EncodeToString(append(append([]byte{}, sig...), 0)),
+		"context-bound signature": parts[0] + "." + parts[1] + "." + b64.EncodeToString(ctxSig),
+		"retired MLDSA65 name":    forged(t, map[string]any{"alg": "MLDSA65", "kid": "test", "typ": "JWT"}, goodClaims(), sig),
+		"alg none":                forged(t, map[string]any{"alg": "none", "kid": "test", "typ": "JWT"}, goodClaims(), nil),
+		"HS256":                   forged(t, map[string]any{"alg": "HS256", "kid": "test", "typ": "JWT"}, goodClaims(), sig[:32]),
+		"no kid":                  forged(t, map[string]any{"alg": "ML-DSA-65", "typ": "JWT"}, goodClaims(), sig),
+		"unknown kid":             forged(t, map[string]any{"alg": "ML-DSA-65", "kid": "nobody", "typ": "JWT"}, goodClaims(), sig),
+		"ML-DSA-44 alg":           forged(t, map[string]any{"alg": "ML-DSA-44", "kid": "test", "typ": "JWT"}, goodClaims(), sig),
+	}
+	for name, raw := range cases {
+		t.Run(name, func(t *testing.T) {
+			if _, err := v.Verify(context.Background(), "Bearer "+raw); !errors.Is(err, ErrAnonymous) {
+				t.Fatalf("err = %v, want ErrAnonymous", err)
+			}
+		})
+	}
+}
+
+func TestUnusableKeysInTheSetDoNotDenyTheRest(t *testing.T) {
+	key := issuerKey(t)
+	pub := b64.EncodeToString(key.sk.PublicKey().Bytes())
+	set, err := json.Marshal(map[string]any{"keys": []any{
+		map[string]any{"kty": "AKP", "alg": "ML-DSA-65", "kid": "short", "pub": b64.EncodeToString([]byte("raw"))},
+		map[string]any{"kty": "AKP", "alg": "ML-DSA-44", "kid": "wrong-alg", "pub": pub},
+		map[string]any{"kty": "AKP", "kid": "no-alg", "pub": pub},
+		map[string]any{"kty": "MLDSA", "alg": "MLDSA65", "kid": "retired", "x": pub},
+		map[string]any{"kty": "AKP", "alg": "ML-DSA-65", "pub": pub},
+		authz.PublicJWK(key.Name, key.sk.PublicKey()),
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	v := NewVerifier(issuer, audience, "", time.Minute)
+	v.fetch = func(context.Context) ([]byte, error) { return set, nil }
+	if _, err := v.Verify(context.Background(), "Bearer "+token(t, key, nil)); err != nil {
+		t.Fatalf("one unusable entry denied the set: %v", err)
+	}
+	for _, kid := range []string{"short", "wrong-alg", "no-alg", "retired"} {
+		k := key
+		k.Name = kid
+		if _, err := v.Verify(context.Background(), "Bearer "+token(t, k, nil)); !errors.Is(err, ErrAnonymous) {
+			t.Fatalf("kid %q resolved to a key: err=%v", kid, err)
+		}
+	}
+}
+
+// classicalSet publishes an EC and an RSA verification key and returns tokens signed by them.
+func classicalSet(t *testing.T) (set []byte, es, rs string) {
+	t.Helper()
+	ec, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rk, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	set, err = json.Marshal(map[string]any{"keys": []any{
+		map[string]any{"kty": "EC", "crv": "P-256", "alg": "ES256", "use": "sig", "kid": "es",
+			"x": b64.EncodeToString(ec.X.FillBytes(make([]byte, 32))), "y": b64.EncodeToString(ec.Y.FillBytes(make([]byte, 32)))},
+		map[string]any{"kty": "RSA", "alg": "RS256", "use": "sig", "kid": "rs",
+			"n": b64.EncodeToString(rk.N.Bytes()), "e": "AQAB"},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sign := func(m gojwt.SigningMethod, kid string, key any) string {
+		now := time.Now()
+		c := gojwt.MapClaims{"iss": issuer, "sub": "u-7", "owner": "acme", "name": "alice",
+			"aud": []string{audience}, "iat": now.Unix(), "exp": now.Add(time.Hour).Unix()}
+		tok := gojwt.NewWithClaims(m, c)
+		tok.Header["kid"] = kid
+		raw, err := tok.SignedString(key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return raw
+	}
+	return set, sign(gojwt.SigningMethodES256, "es", ec), sign(gojwt.SigningMethodRS256, "rs", rk)
 }
 
 func TestVerifierRejectsClassicalJWTByDefaultAndAllowsExplicitOptIn(t *testing.T) {
 	pqKey := issuerKey(t)
-	esKey := classicalES256Key(t)
-	rsKey := classicalRS256Key(t)
-
-	v := verifier(t, pqKey, esKey, rsKey)
-
-	// 1. Default strict Pure-PQ accepts MLDSA65 and rejects valid ES256 & RS256 fail-closed.
-	if _, err := v.Verify(context.Background(), "Bearer "+token(t, pqKey, nil)); err != nil {
-		t.Fatalf("default verifier rejected MLDSA65: %v", err)
+	classical, es, rs := classicalSet(t)
+	pqSet, err := buildJWKS(pqKey)
+	if err != nil {
+		t.Fatal(err)
 	}
-	if _, err := v.Verify(context.Background(), "Bearer "+token(t, esKey, nil)); !errors.Is(err, ErrAnonymous) {
+	var both struct {
+		Keys []json.RawMessage `json:"keys"`
+	}
+	var a, b struct {
+		Keys []json.RawMessage `json:"keys"`
+	}
+	_ = json.Unmarshal(pqSet, &a)
+	_ = json.Unmarshal(classical, &b)
+	both.Keys = append(a.Keys, b.Keys...)
+	set, err := json.Marshal(both)
+	if err != nil {
+		t.Fatal(err)
+	}
+	v := NewVerifier(issuer, audience, "", time.Minute)
+	v.fetch = func(context.Context) ([]byte, error) { return set, nil }
+
+	// 1. Default strict Pure-PQ accepts ML-DSA-65 and rejects valid ES256 & RS256 fail-closed.
+	if _, err := v.Verify(context.Background(), "Bearer "+token(t, pqKey, nil)); err != nil {
+		t.Fatalf("default verifier rejected ML-DSA-65: %v", err)
+	}
+	if _, err := v.Verify(context.Background(), "Bearer "+es); !errors.Is(err, ErrAnonymous) {
 		t.Fatalf("default verifier accepted ES256: err=%v, want ErrAnonymous", err)
 	}
-	if _, err := v.Verify(context.Background(), "Bearer "+token(t, rsKey, nil)); !errors.Is(err, ErrAnonymous) {
+	if _, err := v.Verify(context.Background(), "Bearer "+rs); !errors.Is(err, ErrAnonymous) {
 		t.Fatalf("default verifier accepted RS256: err=%v, want ErrAnonymous", err)
 	}
 
-	// 2. Explicit opt-in permits ES256 & RS256 alongside MLDSA65.
+	// 2. Explicit opt-in permits ES256 & RS256 alongside ML-DSA-65.
 	v.SetAllowLegacyClassicalCrypto(true)
-	if _, err := v.Verify(context.Background(), "Bearer "+token(t, esKey, nil)); err != nil {
+	if _, err := v.Verify(context.Background(), "Bearer "+es); err != nil {
 		t.Fatalf("opt-in verifier rejected ES256: %v", err)
 	}
-	if _, err := v.Verify(context.Background(), "Bearer "+token(t, rsKey, nil)); err != nil {
+	if _, err := v.Verify(context.Background(), "Bearer "+rs); err != nil {
 		t.Fatalf("opt-in verifier rejected RS256: %v", err)
+	}
+	if _, err := v.Verify(context.Background(), "Bearer "+token(t, pqKey, nil)); err != nil {
+		t.Fatalf("opt-in verifier rejected ML-DSA-65: %v", err)
 	}
 
 	// 3. Server config / PolicySet allow_legacy_classical_crypto emits an explicit warning.

@@ -21,10 +21,10 @@ import (
 // serving builds the whole service over a store a test controls, with a real
 // issuer publishing a real key set over a real HTTP endpoint — so the gate under
 // test is the one that ships, fetch included.
-func serving(t *testing.T, s *store, rpm int) (*Server, jwt.Key) {
+func serving(t *testing.T, s *store, rpm int) (*Server, testKey) {
 	t.Helper()
 	key := issuerKey(t)
-	set, err := jwt.BuildJWKS(key)
+	set, err := buildJWKS(key)
 	if err != nil {
 		t.Fatal(err)
 	}

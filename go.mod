@@ -12,8 +12,8 @@ require (
 	go.yaml.in/yaml/v3 v3.0.5
 	golang.org/x/sys v0.47.0
 	hanzo.ai/ai v1.833.395
+	hanzo.ai/authz v1.10.51-0.20261220101423-a40996970c84
 	hanzo.ai/kms/sdk/go v1.1.10
-	lux.network/crypto v1.20.18
 	lux.network/keys v1.4.5
 	lux.network/kms v1.12.29
 	zap-proto.io/go v1.9.10
@@ -159,6 +159,7 @@ require (
 	lux.network/cache v1.3.7 // indirect
 	lux.network/constants v1.6.7 // indirect
 	lux.network/container v0.2.8 // indirect
+	lux.network/crypto v1.20.18 // indirect
 	lux.network/geth v1.20.7 // indirect
 	lux.network/go-bip32 v1.1.3 // indirect
 	lux.network/go-bip39 v1.2.2 // indirect

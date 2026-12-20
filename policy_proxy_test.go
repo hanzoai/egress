@@ -3,14 +3,9 @@ package egress
 import (
 	"bytes"
 	"context"
-	"crypto/ecdsa"
-	"crypto/rand"
-	"crypto/sha256"
 	"crypto/tls"
-	"crypto/x509"
 	"encoding/base64"
 	"encoding/json"
-	"encoding/pem"
 	"fmt"
 	"io"
 	"log/slog"
@@ -24,71 +19,22 @@ import (
 	"testing"
 	"time"
 
-	"github.com/hanzoai/jwt"
-	"lux.network/crypto/mldsa"
 	kms "lux.network/kms/pkg/store"
 	"zap-proto.io/zip"
 )
 
-// signWorkloadJWT mints a real MLDSA65 (default) or ES256-signed JWT carrying
-// arbitrary OIDC, SPIFFE, or CI runner claims, verifiable against jwt.BuildJWKS(key).
-func signWorkloadJWT(t *testing.T, key jwt.Key, claims map[string]any) string {
+// signWorkloadJWT mints an ML-DSA-65 JWT carrying arbitrary OIDC, SPIFFE, or CI
+// runner claims, verifiable against buildJWKS(key).
+func signWorkloadJWT(t *testing.T, key testKey, claims map[string]any) string {
 	t.Helper()
-	alg := key.CryptoAlgorithm
-	if alg == "" {
-		alg = "MLDSA65"
-	}
-	headerJSON, err := json.Marshal(map[string]string{
-		"alg": alg,
-		"typ": "JWT",
-		"kid": key.Name,
-	})
+	raw, err := key.signMap(claims)
 	if err != nil {
 		t.Fatal(err)
 	}
-	payloadJSON, err := json.Marshal(claims)
-	if err != nil {
-		t.Fatal(err)
-	}
-	signingInput := base64.RawURLEncoding.EncodeToString(headerJSON) + "." +
-		base64.RawURLEncoding.EncodeToString(payloadJSON)
-
-	if alg == "MLDSA65" {
-		block, _ := pem.Decode([]byte(key.PrivateKey))
-		if block == nil {
-			t.Fatal("failed to decode test MLDSA65 private key PEM")
-		}
-		sk, err := mldsa.PrivateKeyFromBytes(mldsa.MLDSA65, block.Bytes)
-		if err != nil {
-			t.Fatalf("parse MLDSA65 private key: %v", err)
-		}
-		sig, err := jwt.SigningMethodMLDSA65.Sign(signingInput, sk)
-		if err != nil {
-			t.Fatalf("sign MLDSA65 workload JWT: %v", err)
-		}
-		return signingInput + "." + base64.RawURLEncoding.EncodeToString(sig)
-	}
-
-	block, _ := pem.Decode([]byte(key.PrivateKey))
-	if block == nil {
-		t.Fatal("failed to decode test EC private key PEM")
-	}
-	priv, err := x509.ParseECPrivateKey(block.Bytes)
-	if err != nil {
-		t.Fatalf("parse EC private key: %v", err)
-	}
-	digest := sha256.Sum256([]byte(signingInput))
-	r, s, err := ecdsa.Sign(rand.Reader, priv, digest[:])
-	if err != nil {
-		t.Fatal(err)
-	}
-	sig := make([]byte, 64)
-	r.FillBytes(sig[:32])
-	s.FillBytes(sig[32:])
-	return signingInput + "." + base64.RawURLEncoding.EncodeToString(sig)
+	return raw
 }
 
-func workloadToken(t *testing.T, key jwt.Key, org, sa string) string {
+func workloadToken(t *testing.T, key testKey, org, sa string) string {
 	t.Helper()
 	now := time.Now()
 	return signWorkloadJWT(t, key, map[string]any{
@@ -103,7 +49,7 @@ func workloadToken(t *testing.T, key jwt.Key, org, sa string) string {
 	})
 }
 
-func ciToken(t *testing.T, key jwt.Key, overrides map[string]any) string {
+func ciToken(t *testing.T, key testKey, overrides map[string]any) string {
 	t.Helper()
 	now := time.Now()
 	claims := map[string]any{
@@ -992,7 +938,7 @@ func TestPolicyProxyWithSealedPQAgeKMSEnvelope(t *testing.T) {
 	defer up.Close()
 
 	key := issuerKey(t)
-	set, err := jwt.BuildJWKS(key)
+	set, err := buildJWKS(key)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1199,7 +1145,7 @@ routes:
 func TestWorkloadVerifierSupportsExtraOIDCIssuer(t *testing.T) {
 	iamKey := issuerKey(t)
 	ciKey := issuerKey(t)
-	ciJWKS, err := jwt.BuildJWKS(ciKey)
+	ciJWKS, err := buildJWKS(ciKey)
 	if err != nil {
 		t.Fatal(err)
 	}

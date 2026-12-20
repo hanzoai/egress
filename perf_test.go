@@ -21,7 +21,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/hanzoai/jwt"
 	"github.com/valyala/fasthttp"
 	"zap-proto.io/go/transport"
 	zaphttp "zap-proto.io/http"
@@ -214,11 +213,11 @@ func TestStreamScrubbedSSE_LongLineOver32KiB(t *testing.T) {
 func TestVerifierTokenCacheInvalidatesOnKeyRotationAndClose(t *testing.T) {
 	key1 := issuerKey(t)
 	key2 := issuerKey(t)
-	jwks1, err := jwt.BuildJWKS(key1)
+	jwks1, err := buildJWKS(key1)
 	if err != nil {
 		t.Fatal(err)
 	}
-	jwks2, err := jwt.BuildJWKS(key2)
+	jwks2, err := buildJWKS(key2)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -373,7 +372,7 @@ func TestDirectPurePQZAPStreamSSEAndMuxConnCleanup(t *testing.T) {
 	defer up.Close()
 
 	jwtKey := issuerKey(t)
-	jwksJSON, err := jwt.BuildJWKS(jwtKey)
+	jwksJSON, err := buildJWKS(jwtKey)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -522,7 +521,7 @@ func TestConfigurableInflightOverridesDefaultCeiling(t *testing.T) {
 	defer up.Close()
 
 	jwtKey := issuerKey(t)
-	jwksJSON, _ := jwt.BuildJWKS(jwtKey)
+	jwksJSON, _ := buildJWKS(jwtKey)
 	st := newStore(map[string]string{"orgs/hanzo/runtime/llm/k0": "sk-inflight-test-123456"})
 
 	cfg := Config{

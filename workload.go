@@ -15,6 +15,7 @@ import (
 
 	gojwt "github.com/golang-jwt/jwt/v5"
 	"github.com/hanzoai/jwt"
+	"hanzo.ai/authz"
 )
 
 // Workloads is the dedicated custody and accounting namespace for short-lived
@@ -115,7 +116,6 @@ func (s *issuerSource) parsedKeySet(ctx context.Context) (*parsedKeySet, error) 
 	if prev != nil && bytes.Equal(prev.raw, keys) {
 		refreshed := &parsedKeySet{
 			byKid:     prev.byKid,
-			all:       prev.all,
 			raw:       prev.raw,
 			fetchedAt: now,
 		}
@@ -188,9 +188,9 @@ func (v *Verifier) AddIssuerKeys(issuer string, fetch func(context.Context) ([]b
 // Entries expire at min(30s, verifierTTL, tokenExp) and are invalidated on
 // JWKS key rotation, algorithm policy change, or Verifier.Close().
 const (
-	tokenCacheShards    = 64
-	tokenCachePerShard  = 128 // 64 * 128 = 8,192 max cached tokens
-	maxTokenCacheTTL    = 30 * time.Second
+	tokenCacheShards   = 64
+	tokenCachePerShard = 128 // 64 * 128 = 8,192 max cached tokens
+	maxTokenCacheTTL   = 30 * time.Second
 )
 
 type tokenCacheEntry struct {
@@ -328,11 +328,9 @@ func (s *tokenCacheShard) moveToFrontLocked(e *tokenCacheEntry) {
 	s.pushFrontLocked(e)
 }
 
-const algMLDSA65 = "MLDSA65"
-
 var (
-	pqOnlyValidMethods = []string{algMLDSA65}
-	legacyValidMethods = []string{algMLDSA65, "RS256", "RS384", "RS512", "ES256", "ES384", "ES512", "PS256", "PS384", "PS512"}
+	pqOnlyValidMethods = []string{authz.AlgMLDSA65}
+	legacyValidMethods = []string{authz.AlgMLDSA65, "RS256", "RS384", "RS512", "ES256", "ES384", "ES512", "PS256", "PS384", "PS512"}
 )
 
 // verifiedClaims decodes both standard Hanzo jwt.Claims and workload/CI claims
@@ -508,7 +506,7 @@ func (v *Verifier) parseWithKeySet(raw string, ks *parsedKeySet, allowedIssuers 
 }
 
 func (v *Verifier) verifyToken(ctx context.Context, raw string) (*verifiedClaims, error) {
-	if !v.allowLegacyClassical.Load() && jwtHeaderAlg(raw) != algMLDSA65 {
+	if !v.allowLegacyClassical.Load() && jwtHeaderAlg(raw) != authz.AlgMLDSA65 {
 		return nil, ErrAnonymous
 	}
 

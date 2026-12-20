@@ -4,9 +4,6 @@ import (
 	"bytes"
 	"context"
 	"crypto/tls"
-	"encoding/base64"
-	"encoding/json"
-	"encoding/pem"
 	"io"
 	"log/slog"
 	"net/http"
@@ -16,30 +13,22 @@ import (
 	"testing"
 	"time"
 
-	"github.com/hanzoai/jwt"
-	"lux.network/crypto/mldsa"
 	"zap-proto.io/zip"
 )
 
-func benchMLDSA65Key(b *testing.B) jwt.Key {
+func benchMLDSA65Key(b *testing.B) testKey {
 	b.Helper()
-	pubPEM, privPEM, err := jwt.GenerateMLDSA65Keys()
+	key, err := newTestKey("bench-pq")
 	if err != nil {
 		b.Fatal(err)
 	}
-	return jwt.Key{
-		Name:            "bench-pq",
-		Certificate:     pubPEM,
-		PrivateKey:      privPEM,
-		CryptoAlgorithm: "MLDSA65",
-	}
+	return key
 }
 
-func benchSignWorkloadJWT(b *testing.B, key jwt.Key, iss, org, sa string) string {
+func benchSignWorkloadJWT(b *testing.B, key testKey, iss, org, sa string) string {
 	b.Helper()
-	headerJSON, _ := json.Marshal(map[string]string{"alg": "MLDSA65", "typ": "JWT", "kid": key.Name})
 	now := time.Now()
-	payloadJSON, _ := json.Marshal(map[string]any{
+	raw, err := key.signMap(map[string]any{
 		"iss":             iss,
 		"aud":             []string{audience},
 		"sub":             "spiffe://hanzo.ai/ns/" + org + "/sa/" + sa,
@@ -49,18 +38,10 @@ func benchSignWorkloadJWT(b *testing.B, key jwt.Key, iss, org, sa string) string
 		"iat":             now.Unix(),
 		"exp":             now.Add(time.Hour).Unix(),
 	})
-	signingInput := base64.RawURLEncoding.EncodeToString(headerJSON) + "." +
-		base64.RawURLEncoding.EncodeToString(payloadJSON)
-	block, _ := pem.Decode([]byte(key.PrivateKey))
-	sk, err := mldsa.PrivateKeyFromBytes(mldsa.MLDSA65, block.Bytes)
 	if err != nil {
 		b.Fatal(err)
 	}
-	sig, err := jwt.SigningMethodMLDSA65.Sign(signingInput, sk)
-	if err != nil {
-		b.Fatal(err)
-	}
-	return signingInput + "." + base64.RawURLEncoding.EncodeToString(sig)
+	return raw
 }
 
 func BenchmarkSSEScrub64Chunks(b *testing.B) {
@@ -109,7 +90,7 @@ func BenchmarkKeyRingAcquirePrepared(b *testing.B) {
 
 func BenchmarkVerifierMLDSA65_HanzoAI(b *testing.B) {
 	key := benchMLDSA65Key(b)
-	set, err := jwt.BuildJWKS(key)
+	set, err := buildJWKS(key)
 	if err != nil {
 		b.Fatal(err)
 	}
@@ -187,7 +168,7 @@ func BenchmarkRouteSSE64_App(b *testing.B) {
 	defer up.Close()
 
 	key := benchMLDSA65Key(b)
-	set, err := jwt.BuildJWKS(key)
+	set, err := buildJWKS(key)
 	if err != nil {
 		b.Fatal(err)
 	}

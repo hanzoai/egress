@@ -151,7 +151,7 @@ type Config struct {
 
 	// AllowLegacyClassicalCrypto explicitly opts into accepting classical JWT
 	// signing algorithms (RS256/RS512/ES256/ES384/ES512) alongside FIPS 204
-	// MLDSA65. Defaults to false (strict Pure-PQ MLDSA65 only).
+	// ML-DSA-65. Defaults to false (strict Pure-PQ ML-DSA-65 only).
 	AllowLegacyClassicalCrypto bool
 
 	// unreadable holds EGRESS_URLS entries that are not provider=url. A typo

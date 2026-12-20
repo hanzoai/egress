@@ -14,7 +14,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/hanzoai/jwt"
 	"github.com/valyala/fasthttp"
 	"hanzo.ai/kms/sdk/go/kmsclient"
 	"zap-proto.io/go/transport"
@@ -73,7 +72,7 @@ func startMockCloudPurePQZAP(t *testing.T, pki testMLDSAPKI, jwks []byte, secret
 func TestPurePQZAPClient_JWKS_KMS_IAM(t *testing.T) {
 	pki := makeTestMLDSAPKI(t)
 	key := issuerKey(t)
-	jwks, err := jwt.BuildJWKS(key)
+	jwks, err := buildJWKS(key)
 	if err != nil {
 		t.Fatal(err)
 	}
