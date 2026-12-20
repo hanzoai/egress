@@ -214,7 +214,7 @@ type Verifier struct {
 	httpClient           atomic.Pointer[http.Client]
 	allowLegacyClassical atomic.Bool
 
-	primaryKS  atomic.Pointer[parsedKeySet]
+	primary    keyCache
 	issSnap    atomic.Pointer[issuerSnapshot]
 	tokenCache *verifiedTokenCache
 
@@ -332,53 +332,99 @@ func identify(c *jwt.Claims) (Principal, error) {
 	return p, nil
 }
 
-// parsedPrimaryKeySet returns the parsed primary JWKS, refreshed at most once
-// per ttl. Hot-path hits perform a single lock-free atomic pointer load.
-// A refresh that fails preserves previously held keys.
-func (v *Verifier) parsedPrimaryKeySet(ctx context.Context) (*parsedKeySet, error) {
-	if ks := v.primaryKS.Load(); ks != nil && time.Since(ks.fetchedAt) < v.ttl {
+// parsedPrimaryKeySet returns the parsed primary JWKS for a token naming kid. See
+// keyCache.get for when it is fetched.
+func (v *Verifier) parsedPrimaryKeySet(ctx context.Context, kid string) (*parsedKeySet, error) {
+	return v.primary.get(ctx, kid, v.ttl, v.fetch, v.tokenCache.InvalidateAll)
+}
+
+// refetchFloor is the least time between two fetches of one JWKS, whether the
+// first succeeded or not: an issuer that is down is asked once per floor, not once
+// per request, and a token naming a kid the held set lacks can make the cache ask
+// at most that often. A variable so a test can shorten it.
+var refetchFloor = 10 * time.Second
+
+// minStale is the shortest bound on how long a held set is served once its issuer
+// stops answering. The bound is four TTLs, never under an hour (a token lives an
+// hour): past it the cache holds nothing, so a key the issuer removed does not
+// verify for as long as the issuer stays down.
+const (
+	staleFactor = 4
+	minStale    = time.Hour
+)
+
+// keyCache is one issuer's JWKS: the parsed set, swapped atomically on refresh so
+// the hot path is a lock-free load, and the policy that decides when to fetch.
+type keyCache struct {
+	ks atomic.Pointer[parsedKeySet]
+
+	mu    sync.Mutex // one fetch at a time; held for the length of the request
+	tried time.Time  // the last fetch attempted, whether or not it succeeded
+}
+
+func (s *parsedKeySet) has(kid string) bool {
+	_, ok := s.byKid[kid]
+	return ok
+}
+
+// get returns the key set to verify a token naming kid against. The set is
+// fetched when none is held, when it is older than ttl, or when it lacks kid (a
+// key published after the last fetch), each at most once per refetchFloor; a
+// caller that finds a fetch running waits for it. A fetch that fails keeps the set
+// already held, but a set older than max(4 x ttl, 1 h) is not served. An empty kid
+// asks only for a set that is current.
+func (c *keyCache) get(ctx context.Context, kid string, ttl time.Duration, fetch func(context.Context) ([]byte, error), onRotate func()) (*parsedKeySet, error) {
+	if ks := c.ks.Load(); ks != nil && time.Since(ks.fetchedAt) < ttl && (kid == "" || ks.has(kid)) {
 		return ks, nil
 	}
 
-	v.mu.Lock()
-	defer v.mu.Unlock()
-	if ks := v.primaryKS.Load(); ks != nil && time.Since(ks.fetchedAt) < v.ttl {
-		return ks, nil
-	}
-	prev := v.primaryKS.Load()
-	keys, err := v.fetch(ctx)
-	if err != nil || len(keys) == 0 {
-		if prev != nil {
-			return prev, nil
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	prev := c.ks.Load()
+	due := prev == nil || time.Since(prev.fetchedAt) >= ttl || (kid != "" && !prev.has(kid))
+	var err error
+	if due && time.Since(c.tried) >= refetchFloor {
+		c.tried = time.Now()
+		var keys []byte
+		keys, err = fetch(ctx)
+		if err == nil && len(keys) == 0 {
+			err = errors.New("empty key set")
 		}
 		if err == nil {
-			err = errors.New("empty key set")
+			err = c.store(prev, keys, onRotate)
+		}
+	}
+	ks := c.ks.Load()
+	if ks == nil {
+		if err == nil {
+			err = errors.New("no key set held")
 		}
 		return nil, err
 	}
+	if time.Since(ks.fetchedAt) >= max(staleFactor*ttl, minStale) {
+		return nil, errors.New("held key set is older than the bound")
+	}
+	return ks, nil
+}
+
+// store installs the fetched document. An unchanged document only renews the
+// time; a changed one replaces the set and, when a set was held, calls onRotate.
+// A document with no usable key leaves the set already held.
+func (c *keyCache) store(prev *parsedKeySet, keys []byte, onRotate func()) error {
 	now := time.Now()
 	if prev != nil && bytes.Equal(prev.raw, keys) {
-		refreshed := &parsedKeySet{
-			byKid:     prev.byKid,
-			raw:       prev.raw,
-			fetchedAt: now,
-		}
-		v.primaryKS.Store(refreshed)
-		return refreshed, nil
+		c.ks.Store(&parsedKeySet{byKid: prev.byKid, raw: prev.raw, fetchedAt: now})
+		return nil
 	}
 	parsed, err := parseJWKS(keys, now)
 	if err != nil {
-		if prev != nil {
-			return prev, nil
-		}
-		return nil, err
+		return err
 	}
-	v.primaryKS.Store(parsed)
-	if prev != nil {
-		// Key set rotated — invalidate cached verified tokens immediately.
-		v.tokenCache.InvalidateAll()
+	c.ks.Store(parsed)
+	if prev != nil && onRotate != nil {
+		onRotate()
 	}
-	return parsed, nil
+	return nil
 }
 
 // bearer extracts the token from an Authorization header value.
