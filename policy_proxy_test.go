@@ -25,24 +25,21 @@ import (
 	"time"
 
 	"github.com/hanzoai/jwt"
+	"lux.network/crypto/mldsa"
 	kms "lux.network/kms/pkg/store"
 	"zap-proto.io/zip"
 )
 
-// signWorkloadJWT mints a real ES256-signed JWT carrying arbitrary OIDC,
-// SPIFFE, or CI runner claims, verifiable against jwt.BuildJWKS(key).
+// signWorkloadJWT mints a real MLDSA65 (default) or ES256-signed JWT carrying
+// arbitrary OIDC, SPIFFE, or CI runner claims, verifiable against jwt.BuildJWKS(key).
 func signWorkloadJWT(t *testing.T, key jwt.Key, claims map[string]any) string {
 	t.Helper()
-	block, _ := pem.Decode([]byte(key.PrivateKey))
-	if block == nil {
-		t.Fatal("failed to decode test EC private key PEM")
-	}
-	priv, err := x509.ParseECPrivateKey(block.Bytes)
-	if err != nil {
-		t.Fatalf("parse EC private key: %v", err)
+	alg := key.CryptoAlgorithm
+	if alg == "" {
+		alg = "MLDSA65"
 	}
 	headerJSON, err := json.Marshal(map[string]string{
-		"alg": "ES256",
+		"alg": alg,
 		"typ": "JWT",
 		"kid": key.Name,
 	})
@@ -55,6 +52,31 @@ func signWorkloadJWT(t *testing.T, key jwt.Key, claims map[string]any) string {
 	}
 	signingInput := base64.RawURLEncoding.EncodeToString(headerJSON) + "." +
 		base64.RawURLEncoding.EncodeToString(payloadJSON)
+
+	if alg == "MLDSA65" {
+		block, _ := pem.Decode([]byte(key.PrivateKey))
+		if block == nil {
+			t.Fatal("failed to decode test MLDSA65 private key PEM")
+		}
+		sk, err := mldsa.PrivateKeyFromBytes(mldsa.MLDSA65, block.Bytes)
+		if err != nil {
+			t.Fatalf("parse MLDSA65 private key: %v", err)
+		}
+		sig, err := jwt.SigningMethodMLDSA65.Sign(signingInput, sk)
+		if err != nil {
+			t.Fatalf("sign MLDSA65 workload JWT: %v", err)
+		}
+		return signingInput + "." + base64.RawURLEncoding.EncodeToString(sig)
+	}
+
+	block, _ := pem.Decode([]byte(key.PrivateKey))
+	if block == nil {
+		t.Fatal("failed to decode test EC private key PEM")
+	}
+	priv, err := x509.ParseECPrivateKey(block.Bytes)
+	if err != nil {
+		t.Fatalf("parse EC private key: %v", err)
+	}
 	digest := sha256.Sum256([]byte(signingInput))
 	r, s, err := ecdsa.Sign(rand.Reader, priv, digest[:])
 	if err != nil {

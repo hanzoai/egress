@@ -1,16 +1,20 @@
 package egress
 
 import (
+	"bytes"
 	"context"
 	"crypto"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
+	"crypto/rsa"
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/pem"
 	"errors"
+	"log/slog"
 	"math/big"
+	"strings"
 	"testing"
 	"time"
 
@@ -22,9 +26,23 @@ const (
 	audience = "hanzo-egress"
 )
 
-// issuerKey is a signing key with a published certificate, the shape IAM's own
-// key rows have.
+// issuerKey is a Pure-PQ FIPS 204 ML-DSA-65 signing key with a published key,
+// matching the strict Pure-PQ default.
 func issuerKey(t *testing.T) jwt.Key {
+	t.Helper()
+	pubPEM, privPEM, err := jwt.GenerateMLDSA65Keys()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return jwt.Key{
+		Name:            "test",
+		Certificate:     pubPEM,
+		PrivateKey:      privPEM,
+		CryptoAlgorithm: "MLDSA65",
+	}
+}
+
+func classicalES256Key(t *testing.T) jwt.Key {
 	t.Helper()
 	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
@@ -35,10 +53,25 @@ func issuerKey(t *testing.T) jwt.Key {
 		t.Fatal(err)
 	}
 	return jwt.Key{
-		Name:            "test",
+		Name:            "test-es256",
 		Certificate:     cert(t, priv, &priv.PublicKey),
 		PrivateKey:      string(pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: der})),
 		CryptoAlgorithm: "ES256",
+	}
+}
+
+func classicalRS256Key(t *testing.T) jwt.Key {
+	t.Helper()
+	priv, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	der := x509.MarshalPKCS1PrivateKey(priv)
+	return jwt.Key{
+		Name:            "test-rs256",
+		Certificate:     cert(t, priv, &priv.PublicKey),
+		PrivateKey:      string(pem.EncodeToMemory(&pem.Block{Type: "RSA PRIVATE KEY", Bytes: der})),
+		CryptoAlgorithm: "RS256",
 	}
 }
 
@@ -244,5 +277,54 @@ func TestVerifierMLDSA65(t *testing.T) {
 	}
 	if _, err := v.Verify(context.Background(), "Bearer "+token(t, otherKey, nil)); !errors.Is(err, ErrAnonymous) {
 		t.Fatalf("forged MLDSA65 err = %v, want ErrAnonymous", err)
+	}
+}
+
+func TestVerifierRejectsClassicalJWTByDefaultAndAllowsExplicitOptIn(t *testing.T) {
+	pqKey := issuerKey(t)
+	esKey := classicalES256Key(t)
+	rsKey := classicalRS256Key(t)
+
+	v := verifier(t, pqKey, esKey, rsKey)
+
+	// 1. Default strict Pure-PQ accepts MLDSA65 and rejects valid ES256 & RS256 fail-closed.
+	if _, err := v.Verify(context.Background(), "Bearer "+token(t, pqKey, nil)); err != nil {
+		t.Fatalf("default verifier rejected MLDSA65: %v", err)
+	}
+	if _, err := v.Verify(context.Background(), "Bearer "+token(t, esKey, nil)); !errors.Is(err, ErrAnonymous) {
+		t.Fatalf("default verifier accepted ES256: err=%v, want ErrAnonymous", err)
+	}
+	if _, err := v.Verify(context.Background(), "Bearer "+token(t, rsKey, nil)); !errors.Is(err, ErrAnonymous) {
+		t.Fatalf("default verifier accepted RS256: err=%v, want ErrAnonymous", err)
+	}
+
+	// 2. Explicit opt-in permits ES256 & RS256 alongside MLDSA65.
+	v.SetAllowLegacyClassicalCrypto(true)
+	if _, err := v.Verify(context.Background(), "Bearer "+token(t, esKey, nil)); err != nil {
+		t.Fatalf("opt-in verifier rejected ES256: %v", err)
+	}
+	if _, err := v.Verify(context.Background(), "Bearer "+token(t, rsKey, nil)); err != nil {
+		t.Fatalf("opt-in verifier rejected RS256: %v", err)
+	}
+
+	// 3. Server config / PolicySet allow_legacy_classical_crypto emits an explicit warning.
+	var logBuf bytes.Buffer
+	logger := slog.New(slog.NewJSONHandler(&logBuf, nil))
+	cfg := Config{
+		Listen: ":0", Issuer: issuer, JWKS: "https://hanzo.id/v1/iam/.well-known/jwks",
+		Audience: audience, KMS: "zap://kms:9999", KMSOrg: "hanzo", KMSPath: "hanzo/egress",
+		Recipient: aRecipient(), RPM: 100, Deadline: time.Second,
+		Policy: &PolicySet{AllowLegacyClassicalCrypto: true},
+	}
+	srv, err := New(cfg, newStore(nil), logger)
+	if err != nil {
+		t.Fatalf("New with allow_legacy_classical_crypto: %v", err)
+	}
+	defer func() { _ = srv.Close() }()
+	if !srv.verify.allowLegacyClassical.Load() {
+		t.Fatal("expected allowLegacyClassical=true from PolicySet")
+	}
+	if !strings.Contains(logBuf.String(), "allow_legacy_classical_crypto") {
+		t.Fatalf("expected explicit warning log when allow_legacy_classical_crypto=true, got: %s", logBuf.String())
 	}
 }

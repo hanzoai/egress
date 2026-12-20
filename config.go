@@ -142,6 +142,11 @@ type Config struct {
 	// to reuse the primary JWKS).
 	WorkloadIssuers []string
 
+	// AllowLegacyClassicalCrypto explicitly opts into accepting classical JWT
+	// signing algorithms (RS256/RS512/ES256/ES384/ES512) alongside FIPS 204
+	// MLDSA65. Defaults to false (strict Pure-PQ MLDSA65 only).
+	AllowLegacyClassicalCrypto bool
+
 	// unreadable holds EGRESS_URLS entries that are not provider=url. A typo
 	// there would otherwise be silent, and its symptom — "no upstream is
 	// configured for this provider" at call time — points at the operator who

@@ -109,8 +109,9 @@ type Verifier struct {
 
 	// fetch reads the JWKS document. A field so a test can supply one without
 	// a network.
-	fetch      func(context.Context) ([]byte, error)
-	httpClient atomic.Pointer[http.Client]
+	fetch                func(context.Context) ([]byte, error)
+	httpClient           atomic.Pointer[http.Client]
+	allowLegacyClassical atomic.Bool
 
 	mu    sync.Mutex
 	keys  []byte
@@ -134,6 +135,13 @@ func NewVerifier(issuer, audience, jwksURL string, ttl time.Duration) *Verifier 
 // zap+pq:// endpoints backed by Pure-PQ mTLS 1.3 ZAP).
 func (v *Verifier) SetHTTPClient(c *http.Client) {
 	v.httpClient.Store(c)
+}
+
+// SetAllowLegacyClassicalCrypto controls whether classical JWT signing
+// algorithms (RS256/RS512/ES256/ES384/ES512) are accepted alongside FIPS 204
+// MLDSA65. Defaults to false (strict Pure-PQ MLDSA65 only).
+func (v *Verifier) SetAllowLegacyClassicalCrypto(allow bool) {
+	v.allowLegacyClassical.Store(allow)
 }
 
 func (v *Verifier) client() *http.Client {
