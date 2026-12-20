@@ -104,10 +104,6 @@ func New(cfg Config, store Secrets, log *slog.Logger) (*Server, error) {
 		auditLog = NewAuditLog(nil)
 	}
 	ver := NewVerifier(cfg.Issuer, cfg.Audience, cfg.JWKS, 5*time.Minute)
-	if cfg.AllowLegacyClassicalCrypto || (ps != nil && ps.AllowLegacyClassicalCrypto) {
-		ver.SetAllowLegacyClassicalCrypto(true)
-		log.Warn("allow_legacy_classical_crypto enabled: accepting classical JWT algorithms alongside FIPS 204 ML-DSA-65")
-	}
 	needZAPPQJWKS := isZAPPQURL(cfg.JWKS)
 	for _, entry := range cfg.WorkloadIssuers {
 		if iss, jwksURL, ok := strings.Cut(entry, "="); ok {

@@ -186,7 +186,7 @@ func (v *Verifier) AddIssuerKeys(issuer string, fetch func(context.Context) ([]b
 // verifiedTokenCache is a bounded 64-shard LRU cache keyed strictly by
 // SHA-256(rawJWT) so raw bearer tokens are never retained in cache memory.
 // Entries expire at min(30s, verifierTTL, tokenExp) and are invalidated on
-// JWKS key rotation, algorithm policy change, or Verifier.Close().
+// JWKS key rotation or Verifier.Close().
 const (
 	tokenCacheShards   = 64
 	tokenCachePerShard = 128 // 64 * 128 = 8,192 max cached tokens
@@ -328,10 +328,8 @@ func (s *tokenCacheShard) moveToFrontLocked(e *tokenCacheEntry) {
 	s.pushFrontLocked(e)
 }
 
-var (
-	pqOnlyValidMethods = []string{authz.AlgMLDSA65}
-	legacyValidMethods = []string{authz.AlgMLDSA65, "RS256", "RS384", "RS512", "ES256", "ES384", "ES512", "PS256", "PS384", "PS512"}
-)
+// validMethods is the one JOSE alg a token may carry: ML-DSA-65, the signature IAM issues.
+var validMethods = []string{authz.AlgMLDSA65}
 
 // verifiedClaims decodes both standard Hanzo jwt.Claims and workload/CI claims
 // in a single JSON unmarshal pass during cryptographic JWT verification.
@@ -480,10 +478,6 @@ func peekJWTIssuer(raw string) string {
 }
 
 func (v *Verifier) parseWithKeySet(raw string, ks *parsedKeySet, allowedIssuers map[string]struct{}, singleIssuer string) (*verifiedClaims, error) {
-	validMethods := pqOnlyValidMethods
-	if v.allowLegacyClassical.Load() {
-		validMethods = legacyValidMethods
-	}
 	opts := []gojwt.ParserOption{
 		gojwt.WithValidMethods(validMethods),
 		gojwt.WithAudience(v.audience),
@@ -506,7 +500,7 @@ func (v *Verifier) parseWithKeySet(raw string, ks *parsedKeySet, allowedIssuers 
 }
 
 func (v *Verifier) verifyToken(ctx context.Context, raw string) (*verifiedClaims, error) {
-	if !v.allowLegacyClassical.Load() && jwtHeaderAlg(raw) != authz.AlgMLDSA65 {
+	if jwtHeaderAlg(raw) != authz.AlgMLDSA65 {
 		return nil, ErrAnonymous
 	}
 

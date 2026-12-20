@@ -30,8 +30,7 @@ var (
 // routes. Every route is explicit and fail-closed: an unmatched route, claim,
 // HTTP method, or path prefix is refused with 403 before KMS is read.
 type PolicySet struct {
-	AllowLegacyClassicalCrypto bool          `json:"allow_legacy_classical_crypto,omitempty" yaml:"allow_legacy_classical_crypto,omitempty"`
-	Routes                     []RoutePolicy `json:"routes" yaml:"routes"`
+	Routes []RoutePolicy `json:"routes" yaml:"routes"`
 }
 
 // RoutePolicy binds one logical route ID (/v1/route/{id}/...) to its caller

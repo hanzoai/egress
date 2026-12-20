@@ -3,8 +3,6 @@ package egress
 import (
 	"bytes"
 	"context"
-	"crypto/ecdsa"
-	"crypto/rsa"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -18,7 +16,6 @@ import (
 	"sync/atomic"
 	"time"
 
-	jose "github.com/go-jose/go-jose/v4"
 	gojwt "github.com/golang-jwt/jwt/v5"
 	"github.com/hanzoai/jwt"
 	"hanzo.ai/authz"
@@ -100,9 +97,8 @@ const (
 var ErrAnonymous = errors.New("egress: caller is not identified")
 
 // parsedKeySet holds pre-parsed public verification keys from a JWKS document
-// (FIPS 204 ML-DSA-65 AKP keys and, while legacy classical acceptance exists,
-// RSA and EC keys), swapped atomically on JWKS refresh so hot-path verification
-// never re-parses JSON or public keys.
+// (FIPS 204 ML-DSA-65 AKP keys), swapped atomically on JWKS refresh so hot-path
+// verification never re-parses JSON or public keys.
 type parsedKeySet struct {
 	byKid     map[string]any
 	raw       []byte
@@ -123,8 +119,8 @@ func (s *parsedKeySet) keyfunc(t *gojwt.Token) (any, error) {
 }
 
 // parseJWKS indexes the usable verification keys of a JWKS document by kid. An
-// entry that is not a well-formed key, or names no kid, is skipped without
-// denying the rest of the set; a set with no usable key is an error.
+// entry that is not a well-formed ML-DSA-65 AKP key, or names no kid, is skipped
+// without denying the rest of the set; a set with no usable key is an error.
 func parseJWKS(jwksJSON []byte, fetchedAt time.Time) (*parsedKeySet, error) {
 	var raw struct {
 		Keys []json.RawMessage `json:"keys"`
@@ -147,30 +143,18 @@ func parseJWKS(jwksJSON []byte, fetchedAt time.Time) (*parsedKeySet, error) {
 			continue
 		}
 
-		var pub any
-		if head.Kty == authz.KtyAKP {
-			jwk, err := authz.ParseJWK(rk)
-			if err != nil {
-				continue
-			}
-			pk, err := jwk.PublicKey()
-			if err != nil {
-				continue
-			}
-			pub = pk
-		} else {
-			var jwk jose.JSONWebKey
-			if err := json.Unmarshal(rk, &jwk); err != nil {
-				continue
-			}
-			switch jwk.Key.(type) {
-			case *rsa.PublicKey, *ecdsa.PublicKey:
-				pub = jwk.Key
-			default:
-				continue
-			}
+		if head.Kty != authz.KtyAKP {
+			continue
 		}
-		set.byKid[head.Kid] = pub
+		jwk, err := authz.ParseJWK(rk)
+		if err != nil {
+			continue
+		}
+		pk, err := jwk.PublicKey()
+		if err != nil {
+			continue
+		}
+		set.byKid[head.Kid] = pk
 	}
 	if len(set.byKid) == 0 {
 		return nil, errors.New("jwt: JWKS publishes no usable signing key")
@@ -196,9 +180,8 @@ type Verifier struct {
 
 	// fetch reads the JWKS document. A field so a test can supply one without
 	// a network.
-	fetch                func(context.Context) ([]byte, error)
-	httpClient           atomic.Pointer[http.Client]
-	allowLegacyClassical atomic.Bool
+	fetch      func(context.Context) ([]byte, error)
+	httpClient atomic.Pointer[http.Client]
 
 	primaryKS  atomic.Pointer[parsedKeySet]
 	issSnap    atomic.Pointer[issuerSnapshot]
@@ -255,15 +238,6 @@ func (v *Verifier) Close() {
 // zap+pq:// endpoints backed by Pure-PQ mTLS 1.3 ZAP).
 func (v *Verifier) SetHTTPClient(c *http.Client) {
 	v.httpClient.Store(c)
-}
-
-// SetAllowLegacyClassicalCrypto controls whether classical JWT signing
-// algorithms (RS256/RS512/ES256/ES384/ES512) are accepted alongside FIPS 204
-// ML-DSA-65. Defaults to false (strict Pure-PQ ML-DSA-65 only).
-func (v *Verifier) SetAllowLegacyClassicalCrypto(allow bool) {
-	if v.allowLegacyClassical.Swap(allow) != allow {
-		v.tokenCache.InvalidateAll()
-	}
 }
 
 func (v *Verifier) client() *http.Client {

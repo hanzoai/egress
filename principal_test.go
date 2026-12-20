@@ -1,16 +1,15 @@
 package egress
 
 import (
-	"bytes"
 	"context"
 	"crypto/ecdsa"
+	"crypto/ed25519"
 	"crypto/elliptic"
 	"crypto/mldsa"
 	"crypto/rand"
 	"crypto/rsa"
 	"encoding/json"
 	"errors"
-	"log/slog"
 	"strings"
 	"testing"
 	"time"
@@ -289,8 +288,8 @@ func TestUnusableKeysInTheSetDoNotDenyTheRest(t *testing.T) {
 	}
 }
 
-// classicalSet publishes an EC and an RSA verification key and returns tokens signed by them.
-func classicalSet(t *testing.T) (set []byte, es, rs string) {
+// classicalSet publishes an EC, an RSA and an OKP verification key and returns a token signed by each.
+func classicalSet(t *testing.T) (set []byte, tokens map[string]string) {
 	t.Helper()
 	ec, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
@@ -300,11 +299,16 @@ func classicalSet(t *testing.T) (set []byte, es, rs string) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	edPub, edPriv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
 	set, err = json.Marshal(map[string]any{"keys": []any{
 		map[string]any{"kty": "EC", "crv": "P-256", "alg": "ES256", "use": "sig", "kid": "es",
 			"x": b64.EncodeToString(ec.X.FillBytes(make([]byte, 32))), "y": b64.EncodeToString(ec.Y.FillBytes(make([]byte, 32)))},
 		map[string]any{"kty": "RSA", "alg": "RS256", "use": "sig", "kid": "rs",
 			"n": b64.EncodeToString(rk.N.Bytes()), "e": "AQAB"},
+		map[string]any{"kty": "OKP", "crv": "Ed25519", "alg": "EdDSA", "use": "sig", "kid": "ed", "x": b64.EncodeToString(edPub)},
 	}})
 	if err != nil {
 		t.Fatal(err)
@@ -321,73 +325,47 @@ func classicalSet(t *testing.T) (set []byte, es, rs string) {
 		}
 		return raw
 	}
-	return set, sign(gojwt.SigningMethodES256, "es", ec), sign(gojwt.SigningMethodRS256, "rs", rk)
+	return set, map[string]string{
+		"ES256": sign(gojwt.SigningMethodES256, "es", ec),
+		"RS256": sign(gojwt.SigningMethodRS256, "rs", rk),
+		"EdDSA": sign(gojwt.SigningMethodEdDSA, "ed", edPriv),
+	}
 }
 
-func TestVerifierRejectsClassicalJWTByDefaultAndAllowsExplicitOptIn(t *testing.T) {
+func TestClassicalTokensAndKeysAreRefused(t *testing.T) {
 	pqKey := issuerKey(t)
-	classical, es, rs := classicalSet(t)
+	classical, tokens := classicalSet(t)
 	pqSet, err := buildJWKS(pqKey)
 	if err != nil {
 		t.Fatal(err)
-	}
-	var both struct {
-		Keys []json.RawMessage `json:"keys"`
 	}
 	var a, b struct {
 		Keys []json.RawMessage `json:"keys"`
 	}
 	_ = json.Unmarshal(pqSet, &a)
 	_ = json.Unmarshal(classical, &b)
-	both.Keys = append(a.Keys, b.Keys...)
-	set, err := json.Marshal(both)
+	mixed, err := json.Marshal(map[string]any{"keys": append(a.Keys, b.Keys...)})
 	if err != nil {
 		t.Fatal(err)
 	}
-	v := NewVerifier(issuer, audience, "", time.Minute)
-	v.fetch = func(context.Context) ([]byte, error) { return set, nil }
-
-	// 1. Default strict Pure-PQ accepts ML-DSA-65 and rejects valid ES256 & RS256 fail-closed.
-	if _, err := v.Verify(context.Background(), "Bearer "+token(t, pqKey, nil)); err != nil {
-		t.Fatalf("default verifier rejected ML-DSA-65: %v", err)
-	}
-	if _, err := v.Verify(context.Background(), "Bearer "+es); !errors.Is(err, ErrAnonymous) {
-		t.Fatalf("default verifier accepted ES256: err=%v, want ErrAnonymous", err)
-	}
-	if _, err := v.Verify(context.Background(), "Bearer "+rs); !errors.Is(err, ErrAnonymous) {
-		t.Fatalf("default verifier accepted RS256: err=%v, want ErrAnonymous", err)
-	}
-
-	// 2. Explicit opt-in permits ES256 & RS256 alongside ML-DSA-65.
-	v.SetAllowLegacyClassicalCrypto(true)
-	if _, err := v.Verify(context.Background(), "Bearer "+es); err != nil {
-		t.Fatalf("opt-in verifier rejected ES256: %v", err)
-	}
-	if _, err := v.Verify(context.Background(), "Bearer "+rs); err != nil {
-		t.Fatalf("opt-in verifier rejected RS256: %v", err)
-	}
-	if _, err := v.Verify(context.Background(), "Bearer "+token(t, pqKey, nil)); err != nil {
-		t.Fatalf("opt-in verifier rejected ML-DSA-65: %v", err)
-	}
-
-	// 3. Server config / PolicySet allow_legacy_classical_crypto emits an explicit warning.
-	var logBuf bytes.Buffer
-	logger := slog.New(slog.NewJSONHandler(&logBuf, nil))
-	cfg := Config{
-		Listen: ":0", Issuer: issuer, JWKS: "https://hanzo.id/v1/iam/.well-known/jwks",
-		Audience: audience, KMS: "zap://kms:9999", KMSOrg: "hanzo", KMSPath: "hanzo/egress",
-		Recipient: aRecipient(), RPM: 100, Deadline: time.Second,
-		Policy: &PolicySet{AllowLegacyClassicalCrypto: true},
-	}
-	srv, err := New(cfg, newStore(nil), logger)
+	only, err := json.Marshal(b)
 	if err != nil {
-		t.Fatalf("New with allow_legacy_classical_crypto: %v", err)
+		t.Fatal(err)
 	}
-	defer func() { _ = srv.Close() }()
-	if !srv.verify.allowLegacyClassical.Load() {
-		t.Fatal("expected allowLegacyClassical=true from PolicySet")
-	}
-	if !strings.Contains(logBuf.String(), "allow_legacy_classical_crypto") {
-		t.Fatalf("expected explicit warning log when allow_legacy_classical_crypto=true, got: %s", logBuf.String())
+
+	for name, set := range map[string][]byte{"ML-DSA-65 key beside RSA, EC and OKP keys": mixed, "RSA, EC and OKP keys only": only} {
+		t.Run(name, func(t *testing.T) {
+			v := NewVerifier(issuer, audience, "", time.Minute)
+			v.fetch = func(context.Context) ([]byte, error) { return set, nil }
+			for alg, raw := range tokens {
+				if _, err := v.Verify(context.Background(), "Bearer "+raw); !errors.Is(err, ErrAnonymous) {
+					t.Fatalf("%s token verified against a published classical key: err=%v", alg, err)
+				}
+			}
+			_, err := v.Verify(context.Background(), "Bearer "+token(t, pqKey, nil))
+			if set := name == "ML-DSA-65 key beside RSA, EC and OKP keys"; set && err != nil {
+				t.Fatalf("classical keys in the set denied the ML-DSA-65 key: %v", err)
+			}
+		})
 	}
 }
