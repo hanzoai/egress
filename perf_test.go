@@ -231,6 +231,9 @@ func TestVerifierTokenCacheInvalidatesOnKeyRotationAndClose(t *testing.T) {
 		fetches.Add(1)
 		return *curJWKS.Load(), nil
 	}
+	floor := refetchFloor
+	refetchFloor = 0 // the rotation below happens inside the production floor
+	defer func() { refetchFloor = floor }()
 
 	tok1 := signWorkloadJWT(t, key1, map[string]any{
 		"iss":             "https://hanzo.ai",

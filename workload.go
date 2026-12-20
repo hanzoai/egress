@@ -1,12 +1,10 @@
 package egress
 
 import (
-	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"strings"
 	"sync"
@@ -88,52 +86,11 @@ type issuerSource struct {
 	fetch    func(context.Context) ([]byte, error)
 	onRotate func()
 
-	ks atomic.Pointer[parsedKeySet]
-	mu sync.Mutex
+	keys keyCache
 }
 
-func (s *issuerSource) parsedKeySet(ctx context.Context) (*parsedKeySet, error) {
-	if ks := s.ks.Load(); ks != nil && time.Since(ks.fetchedAt) < s.ttl {
-		return ks, nil
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if ks := s.ks.Load(); ks != nil && time.Since(ks.fetchedAt) < s.ttl {
-		return ks, nil
-	}
-	prev := s.ks.Load()
-	keys, err := s.fetch(ctx)
-	if err != nil || len(keys) == 0 {
-		if prev != nil {
-			return prev, nil
-		}
-		if err == nil {
-			err = errors.New("empty key set")
-		}
-		return nil, err
-	}
-	now := time.Now()
-	if prev != nil && bytes.Equal(prev.raw, keys) {
-		refreshed := &parsedKeySet{
-			byKid:     prev.byKid,
-			raw:       prev.raw,
-			fetchedAt: now,
-		}
-		s.ks.Store(refreshed)
-		return refreshed, nil
-	}
-	parsed, err := parseJWKS(keys, now)
-	if err != nil {
-		if prev != nil {
-			return prev, nil
-		}
-		return nil, err
-	}
-	s.ks.Store(parsed)
-	if prev != nil && s.onRotate != nil {
-		s.onRotate()
-	}
-	return parsed, nil
+func (s *issuerSource) parsedKeySet(ctx context.Context, kid string) (*parsedKeySet, error) {
+	return s.keys.get(ctx, kid, s.ttl, s.fetch, s.onRotate)
 }
 
 // AddIssuer registers an additional trusted OIDC issuer whose JWKS is fetched
@@ -432,23 +389,32 @@ func (v *Verifier) VerifyIdentity(ctx context.Context, authorization string) (Pr
 	return p, wc, nil
 }
 
-// jwtHeaderAlg returns the JOSE "alg" header field from a compact JWS string.
-func jwtHeaderAlg(raw string) string {
+// jwtHeader reads the unverified JOSE "alg" and "kid" header fields of a compact
+// JWS string. The kid only decides which key set to fetch against; the signature
+// check is what accepts the token.
+func jwtHeader(raw string) (alg, kid string) {
 	dot := strings.IndexByte(raw, '.')
 	if dot <= 0 {
-		return ""
+		return "", ""
 	}
 	hdrBytes, err := base64.RawURLEncoding.DecodeString(raw[:dot])
 	if err != nil {
-		return ""
+		return "", ""
 	}
 	var hdr struct {
 		Alg string `json:"alg"`
+		Kid string `json:"kid"`
 	}
 	if err := json.Unmarshal(hdrBytes, &hdr); err != nil {
-		return ""
+		return "", ""
 	}
-	return hdr.Alg
+	return hdr.Alg, hdr.Kid
+}
+
+// jwtHeaderAlg returns the JOSE "alg" header field from a compact JWS string.
+func jwtHeaderAlg(raw string) string {
+	alg, _ := jwtHeader(raw)
+	return alg
 }
 
 // peekJWTIssuer reads the unverified `iss` claim strictly to route to the
@@ -504,6 +470,7 @@ func (v *Verifier) verifyToken(ctx context.Context, raw string) (*verifiedClaims
 		return nil, ErrAnonymous
 	}
 
+	_, kid := jwtHeader(raw)
 	snap := v.issSnap.Load()
 	if snap == nil {
 		return nil, ErrAnonymous
@@ -513,7 +480,7 @@ func (v *Verifier) verifyToken(ctx context.Context, raw string) (*verifiedClaims
 	// Verifies ONCE against the cached parsed *parsedKeySet and checks exact
 	// iss membership in snap.primary (never double-verifies hanzo.ai tokens).
 	if !snap.hasExtra {
-		ks, err := v.parsedPrimaryKeySet(ctx)
+		ks, err := v.parsedPrimaryKeySet(ctx, kid)
 		if err != nil {
 			return nil, fmt.Errorf("%w: keys unavailable", ErrAnonymous)
 		}
@@ -526,7 +493,7 @@ func (v *Verifier) verifyToken(ctx context.Context, raw string) (*verifiedClaims
 	anyKeys := false
 
 	if _, isPrimary := snap.primary[peekedIss]; isPrimary {
-		ks, err := v.parsedPrimaryKeySet(ctx)
+		ks, err := v.parsedPrimaryKeySet(ctx, kid)
 		if err == nil {
 			anyKeys = true
 			if vc, verr := v.parseWithKeySet(raw, ks, snap.primary, peekedIss); verr == nil {
@@ -537,7 +504,7 @@ func (v *Verifier) verifyToken(ctx context.Context, raw string) (*verifiedClaims
 
 	if sources := snap.extras[peekedIss]; len(sources) > 0 {
 		for _, src := range sources {
-			ek, err := src.parsedKeySet(ctx)
+			ek, err := src.parsedKeySet(ctx, kid)
 			if err != nil {
 				continue
 			}
@@ -550,7 +517,7 @@ func (v *Verifier) verifyToken(ctx context.Context, raw string) (*verifiedClaims
 
 	if !anyKeys {
 		// Ensure key-unavailability error semantics match when no key source could be fetched.
-		if _, err := v.parsedPrimaryKeySet(ctx); err == nil {
+		if _, err := v.parsedPrimaryKeySet(ctx, kid); err == nil {
 			anyKeys = true
 		}
 	}
