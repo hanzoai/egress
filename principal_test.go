@@ -241,16 +241,16 @@ func TestVerifierRefusesWhatIsNotAStandardMLDSA65Token(t *testing.T) {
 	tamperedBody, _ := json.Marshal(tampered)
 
 	cases := map[string]string{
-		"tampered payload":        parts[0] + "." + b64.EncodeToString(tamperedBody) + "." + parts[2],
-		"short signature":         parts[0] + "." + parts[1] + "." + b64.EncodeToString(sig[:len(sig)-1]),
-		"long signature":          parts[0] + "." + parts[1] + "." + b64.EncodeToString(append(append([]byte{}, sig...), 0)),
-		"context-bound signature": parts[0] + "." + parts[1] + "." + b64.EncodeToString(ctxSig),
-		"retired MLDSA65 name":    forged(t, map[string]any{"alg": "MLDSA65", "kid": "test", "typ": "JWT"}, goodClaims(), sig),
-		"alg none":                forged(t, map[string]any{"alg": "none", "kid": "test", "typ": "JWT"}, goodClaims(), nil),
-		"HS256":                   forged(t, map[string]any{"alg": "HS256", "kid": "test", "typ": "JWT"}, goodClaims(), sig[:32]),
-		"no kid":                  forged(t, map[string]any{"alg": "ML-DSA-65", "typ": "JWT"}, goodClaims(), sig),
-		"unknown kid":             forged(t, map[string]any{"alg": "ML-DSA-65", "kid": "nobody", "typ": "JWT"}, goodClaims(), sig),
-		"ML-DSA-44 alg":           forged(t, map[string]any{"alg": "ML-DSA-44", "kid": "test", "typ": "JWT"}, goodClaims(), sig),
+		"tampered payload":                         parts[0] + "." + b64.EncodeToString(tamperedBody) + "." + parts[2],
+		"short signature":                          parts[0] + "." + parts[1] + "." + b64.EncodeToString(sig[:len(sig)-1]),
+		"long signature":                           parts[0] + "." + parts[1] + "." + b64.EncodeToString(append(append([]byte{}, sig...), 0)),
+		"context-bound signature":                  parts[0] + "." + parts[1] + "." + b64.EncodeToString(ctxSig),
+		"retired name, signature of another input": forged(t, map[string]any{"alg": "MLDSA65", "kid": "test", "typ": "JWT"}, goodClaims(), sig),
+		"alg none":                                 forged(t, map[string]any{"alg": "none", "kid": "test", "typ": "JWT"}, goodClaims(), nil),
+		"HS256":                                    forged(t, map[string]any{"alg": "HS256", "kid": "test", "typ": "JWT"}, goodClaims(), sig[:32]),
+		"no kid":                                   forged(t, map[string]any{"alg": "ML-DSA-65", "typ": "JWT"}, goodClaims(), sig),
+		"unknown kid":                              forged(t, map[string]any{"alg": "ML-DSA-65", "kid": "nobody", "typ": "JWT"}, goodClaims(), sig),
+		"ML-DSA-44 alg":                            forged(t, map[string]any{"alg": "ML-DSA-44", "kid": "test", "typ": "JWT"}, goodClaims(), sig),
 	}
 	for name, raw := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -280,7 +280,7 @@ func TestUnusableKeysInTheSetDoNotDenyTheRest(t *testing.T) {
 	if _, err := v.Verify(context.Background(), "Bearer "+token(t, key, nil)); err != nil {
 		t.Fatalf("one unusable entry denied the set: %v", err)
 	}
-	for _, kid := range []string{"short", "wrong-alg", "no-alg", "retired"} {
+	for _, kid := range []string{"short", "wrong-alg", "no-alg"} {
 		k := key
 		k.Name = kid
 		if _, err := v.Verify(context.Background(), "Bearer "+token(t, k, nil)); !errors.Is(err, ErrAnonymous) {
@@ -390,4 +390,92 @@ func TestVerifierRejectsClassicalJWTByDefaultAndAllowsExplicitOptIn(t *testing.T
 	if !strings.Contains(logBuf.String(), "allow_legacy_classical_crypto") {
 		t.Fatalf("expected explicit warning log when allow_legacy_classical_crypto=true, got: %s", logBuf.String())
 	}
+}
+
+// retiredToken signs claims the way the first spelling did: alg MLDSA65, the same ML-DSA-65 signature.
+func retiredToken(t *testing.T, k testKey, claims map[string]any) string {
+	t.Helper()
+	h, err := json.Marshal(map[string]any{"alg": "MLDSA65", "kid": k.Name, "typ": "JWT"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	c, err := json.Marshal(claims)
+	if err != nil {
+		t.Fatal(err)
+	}
+	input := b64.EncodeToString(h) + "." + b64.EncodeToString(c)
+	sig, err := authz.SigningMethodMLDSA65.Sign(input, k.sk)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return input + "." + b64.EncodeToString(sig)
+}
+
+// retiredJWKS publishes keys in the first spelling: kty MLDSA, alg MLDSA65, the raw public key in x.
+func retiredJWKS(t *testing.T, keys ...testKey) []byte {
+	t.Helper()
+	set := make([]any, 0, len(keys))
+	for _, k := range keys {
+		set = append(set, map[string]any{"kty": "MLDSA", "alg": "MLDSA65", "kid": k.Name, "x": b64.EncodeToString(k.sk.PublicKey().Bytes())})
+	}
+	out, err := json.Marshal(map[string]any{"keys": set})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return out
+}
+
+func TestVerifierReadsTheRetiredSpellingOfAMachineToken(t *testing.T) {
+	key := issuerKey(t)
+	for name, set := range map[string][]byte{"retired key": retiredJWKS(t, key), "registered key": mustJWKS(t, key)} {
+		t.Run(name, func(t *testing.T) {
+			v := NewVerifier(issuer, audience, "", time.Minute)
+			v.fetch = func(context.Context) ([]byte, error) { return set, nil }
+			p, err := v.Verify(context.Background(), "Bearer "+retiredToken(t, key, goodClaims()))
+			if err != nil {
+				t.Fatalf("retired-spelling token refused: %v", err)
+			}
+			if p.Org != "acme" || p.Name != "u-7" {
+				t.Fatalf("principal = %+v, want acme/u-7", p)
+			}
+		})
+	}
+
+	v := NewVerifier(issuer, audience, "", time.Minute)
+	v.fetch = func(context.Context) ([]byte, error) { return retiredJWKS(t, key), nil }
+	other := issuerKey(t)
+	expired := goodClaims()
+	expired["exp"] = time.Now().Add(-time.Hour).Unix()
+	otherAud := goodClaims()
+	otherAud["aud"] = []string{"someone-else"}
+	otherIss := goodClaims()
+	otherIss["iss"] = "https://evil.example"
+	tampered := strings.Split(retiredToken(t, key, goodClaims()), ".")
+	evil := goodClaims()
+	evil["owner"] = "evil"
+	evilBody, _ := json.Marshal(evil)
+	tampered[1] = b64.EncodeToString(evilBody)
+	cases := map[string]string{
+		"another key under the kid": retiredToken(t, other, goodClaims()),
+		"expired":                   retiredToken(t, key, expired),
+		"another audience":          retiredToken(t, key, otherAud),
+		"another issuer":            retiredToken(t, key, otherIss),
+		"tampered payload":          strings.Join(tampered, "."),
+	}
+	for name, raw := range cases {
+		t.Run(name, func(t *testing.T) {
+			if _, err := v.Verify(context.Background(), "Bearer "+raw); !errors.Is(err, ErrAnonymous) {
+				t.Fatalf("err = %v, want ErrAnonymous", err)
+			}
+		})
+	}
+}
+
+func mustJWKS(t *testing.T, keys ...testKey) []byte {
+	t.Helper()
+	set, err := buildJWKS(keys...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return set
 }

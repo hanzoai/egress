@@ -158,6 +158,20 @@ func parseJWKS(jwksJSON []byte, fetchedAt time.Time) (*parsedKeySet, error) {
 				continue
 			}
 			pub = pk
+		} else if head.Kty == authz.KtyRetired {
+			// The first spelling IAM published machine-app keys in; read until stage 2 deletes it.
+			var rj struct {
+				Alg string `json:"alg"`
+				X   string `json:"x"`
+			}
+			if err := json.Unmarshal(rk, &rj); err != nil {
+				continue
+			}
+			pk, err := authz.RetiredPublicKey(rj.Alg, rj.X)
+			if err != nil {
+				continue
+			}
+			pub = pk
 		} else {
 			var jwk jose.JSONWebKey
 			if err := json.Unmarshal(rk, &jwk); err != nil {

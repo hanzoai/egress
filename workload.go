@@ -3,6 +3,8 @@ package egress
 import (
 	"bytes"
 	"context"
+	"crypto"
+	"crypto/mldsa"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
@@ -479,7 +481,50 @@ func peekJWTIssuer(raw string) string {
 	return peek.Iss
 }
 
+// algRetired is the first alg IAM signed machine-app tokens with (hanzo-egress, hanzo-ci, hanzo-dial): the same
+// ML-DSA-65 signature under another label. It is read verify-only through authz, never registered with
+// golang-jwt, until stage 2 deletes it.
+const algRetired = "MLDSA65"
+
+// parseRetired verifies a token that names algRetired with authz, which checks the signature against the key the
+// kid names, the expiry and the issuer allowlist, then decodes the claims the signature covers and applies the
+// audience and expiry checks the parser applies to every other token.
+func (v *Verifier) parseRetired(raw string, ks *parsedKeySet, allowedIssuers map[string]struct{}, singleIssuer string) (*verifiedClaims, error) {
+	issuers := make([]string, 0, len(allowedIssuers)+1)
+	if singleIssuer != "" {
+		issuers = append(issuers, singleIssuer)
+	}
+	for iss := range allowedIssuers {
+		issuers = append(issuers, iss)
+	}
+	keys := func(kid string) []crypto.PublicKey {
+		if pk, ok := ks.byKid[kid].(*mldsa.PublicKey); ok {
+			return []crypto.PublicKey{pk}
+		}
+		return nil
+	}
+	if _, err := authz.Verify(raw, keys, issuers); err != nil {
+		return nil, ErrAnonymous
+	}
+	parts := strings.Split(raw, ".")
+	payload, err := base64.RawURLEncoding.DecodeString(parts[1])
+	if err != nil {
+		return nil, ErrAnonymous
+	}
+	vc := &verifiedClaims{}
+	if err := json.Unmarshal(payload, vc); err != nil {
+		return nil, ErrAnonymous
+	}
+	if err := gojwt.NewValidator(gojwt.WithAudience(v.audience), gojwt.WithExpirationRequired()).Validate(vc); err != nil {
+		return nil, ErrAnonymous
+	}
+	return vc, nil
+}
+
 func (v *Verifier) parseWithKeySet(raw string, ks *parsedKeySet, allowedIssuers map[string]struct{}, singleIssuer string) (*verifiedClaims, error) {
+	if jwtHeaderAlg(raw) == algRetired {
+		return v.parseRetired(raw, ks, allowedIssuers, singleIssuer)
+	}
 	validMethods := pqOnlyValidMethods
 	if v.allowLegacyClassical.Load() {
 		validMethods = legacyValidMethods
@@ -506,7 +551,7 @@ func (v *Verifier) parseWithKeySet(raw string, ks *parsedKeySet, allowedIssuers 
 }
 
 func (v *Verifier) verifyToken(ctx context.Context, raw string) (*verifiedClaims, error) {
-	if !v.allowLegacyClassical.Load() && jwtHeaderAlg(raw) != authz.AlgMLDSA65 {
+	if alg := jwtHeaderAlg(raw); !v.allowLegacyClassical.Load() && alg != authz.AlgMLDSA65 && alg != algRetired {
 		return nil, ErrAnonymous
 	}
 
