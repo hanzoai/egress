@@ -111,6 +111,64 @@ func TestAFailedFetchStartsTheFloorToo(t *testing.T) {
 	}
 }
 
+// A caller that gives up while it is the one fetching must not fail the callers behind
+// it: the fetch is the cache's and runs to its end, and what it learned is kept.
+func TestACallerThatGivesUpDoesNotPoisonTheOnesBehindIt(t *testing.T) {
+	key := issuerKey(t)
+	src := newCounted(t, key)
+	v := NewVerifier(issuer, audience, "", time.Hour)
+	started, release := make(chan struct{}), make(chan struct{})
+	v.fetch = func(ctx context.Context) ([]byte, error) {
+		close(started)
+		<-release
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		return src.fetch(ctx)
+	}
+
+	leader, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() {
+		_, err := v.Verify(leader, "Bearer "+token(t, key, nil))
+		done <- err
+	}()
+	<-started
+	cancel()
+	close(release)
+	if err := <-done; err != nil {
+		t.Fatalf("the caller that gave up was refused: %v", err)
+	}
+	if _, err := v.Verify(context.Background(), "Bearer "+token(t, key, nil)); err != nil {
+		t.Fatalf("a caller behind a cancelled fetch was refused: %v", err)
+	}
+	if n := src.hits.Load(); n != 1 {
+		t.Fatalf("the keys were fetched %d times, want 1", n)
+	}
+}
+
+// A document that publishes no usable key is a failed fetch: it must not replace
+// the keys already held, and the held keys keep verifying.
+func TestADocumentWithNoKeyKeepsTheSetHeld(t *testing.T) {
+	key := issuerKey(t)
+	src := newCounted(t, key)
+	v := NewVerifier(issuer, audience, "", time.Minute)
+	v.fetch = src.fetch
+	if _, err := v.Verify(context.Background(), "Bearer "+token(t, key, nil)); err != nil {
+		t.Fatal(err)
+	}
+
+	empty := []byte(`{"keys":[]}`)
+	src.set.Store(&empty)
+	forget(&v.primary, 2*time.Minute)
+	if _, err := v.Verify(context.Background(), "Bearer "+token(t, key, nil)); err != nil {
+		t.Fatalf("an issuer that answered with no keys took the held keys away: %v", err)
+	}
+	if n := src.hits.Load(); n != 2 {
+		t.Fatalf("the keys were fetched %d times, want 2", n)
+	}
+}
+
 func TestASetOlderThanTheBoundIsNotServed(t *testing.T) {
 	key := issuerKey(t)
 	src := newCounted(t, key)

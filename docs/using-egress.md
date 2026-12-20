@@ -109,7 +109,7 @@ Mint it from the identity your service already has — its `clientId` and
 `clientSecret` — and scope it to egress with RFC 8707 `resource`:
 
 ```
-POST https://hanzo.id/v1/iam/oauth/token
+POST https://hanzo.ai/v1/iam/oauth/token
 Authorization: Basic base64(clientId:clientSecret)      # client_secret_basic
 grant_type=client_credentials&resource=hanzo-egress
 ```
@@ -131,7 +131,7 @@ entirely by its unit file. There is no orchestrator to ask.
 | flag | env | default | what it decides |
 |---|---|---|---|
 | `-listen` | `EGRESS_LISTEN` | `:9653` | inbound ZAP address. Bind to the interface callers reach, never `0.0.0.0` on a public host. |
-| `-issuer` | `EGRESS_ISSUER` | `https://hanzo.id` | the `iss` every token must name |
+| `-issuer` | `EGRESS_ISSUER` | `https://hanzo.ai` | the `iss` every token must name |
 | `-jwks` | `EGRESS_JWKS` | — | where that issuer publishes its keys. Under the IAM prefix, not the host root. |
 | `-audience` | `EGRESS_AUDIENCE` | — | the `aud` a token must carry. **No default on purpose**: a service accepting any audience accepts a token minted for a different app. |
 | `-kms` | `EGRESS_KMS` | — | credential store. `zap://` from inside the cluster, `https://` from outside. |
