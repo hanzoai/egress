@@ -59,7 +59,10 @@ func ensurePQTransports() {
 				return &pqHTTPServer{
 					addr:   addr,
 					tlsCfg: tlsCfg,
-					srv:    &fasthttp.Server{Handler: h},
+					srv: &fasthttp.Server{
+						Handler:        h,
+						ReadBufferSize: 16 * 1024,
+					},
 				}
 			},
 		})

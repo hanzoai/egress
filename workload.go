@@ -186,7 +186,31 @@ func (v *Verifier) VerifyIdentity(ctx context.Context, authorization string) (Pr
 	return Principal{}, WorkloadClaims{}, ErrAnonymous
 }
 
+const algMLDSA65 = "MLDSA65"
+
+// jwtHeaderAlg returns the JOSE "alg" header field from a compact JWS string.
+func jwtHeaderAlg(raw string) string {
+	dot := strings.IndexByte(raw, '.')
+	if dot <= 0 {
+		return ""
+	}
+	hdrBytes, err := base64.RawURLEncoding.DecodeString(raw[:dot])
+	if err != nil {
+		return ""
+	}
+	var hdr struct {
+		Alg string `json:"alg"`
+	}
+	if err := json.Unmarshal(hdrBytes, &hdr); err != nil {
+		return ""
+	}
+	return hdr.Alg
+}
+
 func (v *Verifier) verifyToken(ctx context.Context, raw string) (*jwt.Claims, error) {
+	if !v.allowLegacyClassical.Load() && jwtHeaderAlg(raw) != algMLDSA65 {
+		return nil, ErrAnonymous
+	}
 	keys, primaryErr := v.keySet(ctx)
 	if primaryErr == nil {
 		v.mu.Lock()
