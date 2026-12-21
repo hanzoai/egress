@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"hanzo.ai/ai/proxy"
+	"hanzo.ai/fabric"
 	"zap-proto.io/zip"
 	"zap-proto.io/zip/middleware"
 )
@@ -127,6 +128,8 @@ func New(cfg Config, store Secrets, log *slog.Logger) (*Server, error) {
 			return nil, err
 		}
 		ver.SetHTTPClient(&http.Client{Timeout: 10 * time.Second, Transport: pqZAPClient})
+	} else {
+		ver.SetHTTPClient(fabric.HTTPClient(10 * time.Second))
 	}
 	maxInflight := cfg.Inflight
 	if maxInflight <= 0 {

@@ -20,8 +20,11 @@ import (
 	jose "github.com/go-jose/go-jose/v4"
 	gojwt "github.com/golang-jwt/jwt/v5"
 	"github.com/hanzoai/jwt"
+	"hanzo.ai/fabric"
 	"lux.network/crypto/mldsa"
 )
+
+var defaultVerifierHTTPClient = fabric.HTTPClient(10 * time.Second)
 
 // Principal is the identity a call spends under: the tenant that owns the
 // credential and the person or program inside it.
@@ -267,7 +270,7 @@ func (v *Verifier) client() *http.Client {
 	if c := v.httpClient.Load(); c != nil {
 		return c
 	}
-	return http.DefaultClient
+	return defaultVerifierHTTPClient
 }
 
 // Verify returns the principal behind an Authorization header value, or

@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/valyala/fasthttp"
+	"hanzo.ai/fabric"
 	"zap-proto.io/go/transport"
 	zaphttp "zap-proto.io/http"
 )
@@ -105,7 +106,7 @@ func newPurePQZAPTransport(certFile, keyFile, caFile string, zapHosts map[string
 		baseTLS:     tlsCfg,
 		dialTimeout: defaultZAPPQDialTime,
 		zapHosts:    zapHosts,
-		fallback:    http.DefaultTransport,
+		fallback:    fabric.HTTPTransport(nil),
 		idle:        make(map[string][]*tls.Conn),
 	}, nil
 }
@@ -142,7 +143,7 @@ func (t *purePQZAPTransport) RoundTrip(req *http.Request) (*http.Response, error
 	if !t.shouldUseZAP(req.URL) {
 		fb := t.fallback
 		if fb == nil {
-			fb = http.DefaultTransport
+			fb = fabric.HTTPTransport(nil)
 		}
 		return fb.RoundTrip(req)
 	}
@@ -193,10 +194,31 @@ func (t *purePQZAPTransport) RoundTrip(req *http.Request) (*http.Response, error
 
 func (t *purePQZAPTransport) dial(ctx context.Context, addr, serverName string) (*tls.Conn, error) {
 	cfg := t.baseTLS.Clone()
-	if serverName != "" {
-		cfg.ServerName = serverName
+	var (
+		rawConn net.Conn
+		err     error
+	)
+	if svc, ok := fabric.ServiceName(addr); ok {
+		if len(cfg.Certificates) > 0 {
+			cfg.ServerName = fabric.MeshServerName(serverName, cfg.Certificates[0])
+		} else if serverName != "" {
+			cfg.ServerName = serverName
+		}
+		dialCtx := ctx
+		var cancel context.CancelFunc
+		if t.dialTimeout > 0 {
+			if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+				dialCtx, cancel = context.WithTimeout(ctx, t.dialTimeout)
+				defer cancel()
+			}
+		}
+		rawConn, err = fabric.DialContext(dialCtx, svc)
+	} else {
+		if serverName != "" {
+			cfg.ServerName = serverName
+		}
+		rawConn, err = (&net.Dialer{Timeout: t.dialTimeout}).DialContext(ctx, "tcp", addr)
 	}
-	rawConn, err := (&net.Dialer{Timeout: t.dialTimeout}).DialContext(ctx, "tcp", addr)
 	if err != nil {
 		return nil, fmt.Errorf("egress: zap+pq dial %s: %w", addr, err)
 	}

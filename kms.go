@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"hanzo.ai/fabric"
 	"hanzo.ai/kms/sdk/go/kmsclient"
 )
 
@@ -81,6 +82,8 @@ func Vault(cfg Config) (Secrets, func(), error) {
 				return nil, nil, err
 			}
 			store.HTTPClient = &http.Client{Timeout: 15 * time.Second, Transport: pqZAPRT}
+		} else {
+			store.HTTPClient = fabric.HTTPClient(15 * time.Second)
 		}
 		store.Endpoint, store.IAMEndpoint, store.ClientID, store.ClientSecret = kmsEP, iamEP, cfg.ClientID, secret
 	}
