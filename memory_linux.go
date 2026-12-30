@@ -6,30 +6,81 @@
 package egress
 
 import (
+	"bufio"
+	"bytes"
 	"fmt"
 	"os"
+	"strconv"
 	"strings"
 
 	"golang.org/x/sys/unix"
 )
 
+// swapDisabled reports whether the Linux kernel has zero configured swap space
+// (SwapTotal == 0 in /proc/meminfo and no active entries in /proc/swaps).
+// Fail-closed: any read or parse error returns false so LockMemory still pins.
+func swapDisabled() bool {
+	meminfo, err := os.ReadFile("/proc/meminfo")
+	if err != nil {
+		return false
+	}
+	swaps, err := os.ReadFile("/proc/swaps")
+	if err != nil {
+		return false
+	}
+	return parseSwapDisabled(meminfo, swaps)
+}
+
+func parseSwapDisabled(meminfo, swaps []byte) bool {
+	foundSwapTotal := false
+	sc := bufio.NewScanner(bytes.NewReader(meminfo))
+	for sc.Scan() {
+		line := sc.Text()
+		if !strings.HasPrefix(line, "SwapTotal:") {
+			continue
+		}
+		fields := strings.Fields(line)
+		if len(fields) < 2 {
+			return false
+		}
+		kb, err := strconv.ParseUint(fields[1], 10, 64)
+		if err != nil || kb != 0 {
+			return false
+		}
+		foundSwapTotal = true
+		break
+	}
+	if !foundSwapTotal {
+		return false
+	}
+	// /proc/swaps has a single header line when no swap devices are active.
+	lines := 0
+	sc2 := bufio.NewScanner(bytes.NewReader(swaps))
+	for sc2.Scan() {
+		if strings.TrimSpace(sc2.Text()) != "" {
+			lines++
+		}
+	}
+	return lines == 1
+}
+
 // LockMemory pins every page this process has and every page it will get, so no
 // provider key is ever written to swap.
 //
-// THIS IS THE LAST WAY A CREDENTIAL REACHED DISK. The unit already refuses core
-// dumps, mounts no writable path and hides /proc, and this service writes no
-// file — but none of that governs the kernel, which may page anonymous memory
-// out whenever it likes. A key held only in RAM is still a key on a disk once it
-// has been swapped, and it stays there after the process is gone.
+// When the kernel has zero configured swap (SwapTotal == 0 and no active
+// /proc/swaps entries, e.g. swapless microVMs), anonymous pages cannot be
+// swapped to disk and calling mlockall(MCL_CURRENT|MCL_FUTURE) is skipped:
+// Linux rejects madvise(MADV_DONTNEED) with EINVAL on VM_LOCKED VMAs, which
+// breaks Go's heap scavenger and leaks gigabytes of freed Go spans.
 //
-// MCL_FUTURE matters as much as MCL_CURRENT: the credential does not exist yet
-// when this runs. It is called before the store is opened for exactly that
-// reason — locking after a secret is in memory locks it too late.
-//
-// Failing here is fatal by design. "Best effort" would mean the guarantee this
-// service is built on holds on some hosts and not others, with nothing to say
-// which, and the operator finding out from a disk forensics report.
+// Failing here when swap IS enabled is fatal by design. "Best effort" would
+// mean the guarantee this service is built on holds on some hosts and not
+// others, with nothing to say which, and the operator finding out from a disk
+// forensics report.
 func LockMemory() error {
+	if swapDisabled() {
+		return nil
+	}
 	if err := unix.Mlockall(unix.MCL_CURRENT | unix.MCL_FUTURE); err != nil {
 		return fmt.Errorf("lock memory: %w — a provider key would be swappable. "+
 			"Grant the lock (LimitMEMLOCK=infinity in the unit, or CAP_IPC_LOCK) rather than "+
