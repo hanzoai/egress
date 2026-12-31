@@ -3,7 +3,6 @@ package egress
 import (
 	"bufio"
 	"bytes"
-	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/mldsa"
@@ -11,7 +10,6 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
-	"encoding/binary"
 	"encoding/pem"
 	"errors"
 	"fmt"
@@ -27,8 +25,8 @@ import (
 	"time"
 
 	"github.com/valyala/fasthttp"
+	zaplib "lux.network/zap"
 	"zap-proto.io/go/transport"
-	zaphttp "zap-proto.io/http"
 )
 
 type testMLDSAPKI struct {
@@ -158,6 +156,23 @@ func freeTCPAddr(t *testing.T) string {
 	return addr
 }
 
+func sendNativeUnaryZAP(conn net.Conn, opReq nativeOpRequest) (nativeOpResponse, error) {
+	raw := buildNativeOpRequest(opReq)
+	if _, err := writeNativeZAPFrame(conn, nil, raw); err != nil {
+		return nativeOpResponse{}, err
+	}
+	br := bufio.NewReader(conn)
+	rbuf, err := readNativeZAPFrameInto(br, nil, maxNativeZAPFrame)
+	if err != nil {
+		return nativeOpResponse{}, err
+	}
+	msg, err := zaplib.Parse(rbuf)
+	if err != nil {
+		return nativeOpResponse{}, err
+	}
+	return readNativeOpResponse(msg)
+}
+
 func TestPQTLSRejectsClassicalP256CertAtStartup(t *testing.T) {
 	p256Cert, p256Key := makeECDSAP256CertFiles(t)
 	if _, err := loadPQTLSServerConfig(p256Cert, p256Key, ""); err == nil {
@@ -167,6 +182,14 @@ func TestPQTLSRejectsClassicalP256CertAtStartup(t *testing.T) {
 	pki := makeTestMLDSAPKI(t)
 	if _, err := loadPQTLSServerConfig(pki.certFile, pki.keyFile, p256Cert); err == nil {
 		t.Fatal("ECDSA P-256 CA cert was accepted; must fail closed and require ML-DSA")
+	}
+
+	cfg, err := loadPQTLSServerConfig(pki.certFile, pki.keyFile, pki.caFile)
+	if err != nil {
+		t.Fatalf("loadPQTLSServerConfig valid ML-DSA: %v", err)
+	}
+	if len(cfg.NextProtos) != 0 {
+		t.Fatalf("NextProtos = %v, want nil", cfg.NextProtos)
 	}
 }
 
@@ -240,54 +263,38 @@ func TestPQTLSListenersEnforceMLKEMAndMLDSAOnZAPAndHTTPS(t *testing.T) {
 		t.Fatalf("unexpected TLS state: %+v", resp.TLS)
 	}
 
-	// 2. Pure-PQ MLKEM1024 + ML-DSA-65 mTLS succeeds over ZAP listener.
-	zapClientTLS := &tls.Config{
+	// 2. Pure-PQ MLKEM1024 + ML-DSA-65 mTLS succeeds over native 0x82/0x83 ZAP listener (NextProtos: nil).
+	zapClientTLS := transport.PurePQTLSConfig(&tls.Config{
 		ServerName:       "egress.internal",
 		RootCAs:          pki.caPool,
 		Certificates:     []tls.Certificate{pki.pair},
 		MinVersion:       tls.VersionTLS13,
 		MaxVersion:       tls.VersionTLS13,
 		CurvePreferences: []tls.CurveID{tls.MLKEM1024},
-	}
+		NextProtos:       nil,
+	})
 	conn, err := tls.DialWithDialer(&net.Dialer{Timeout: 3 * time.Second}, "tcp", zapAddr, zapClientTLS)
 	if err != nil {
 		t.Fatalf("ZAP PQ-mTLS dial failed: %v", err)
 	}
-	if st := conn.ConnectionState(); st.CurveID != tls.MLKEM1024 || st.Version != tls.VersionTLS13 {
+	if st := conn.ConnectionState(); st.CurveID != tls.MLKEM1024 || st.Version != tls.VersionTLS13 || st.NegotiatedProtocol != "" {
 		_ = conn.Close()
-		t.Fatalf("ZAP negotiated %v / 0x%x, want MLKEM1024 / TLS 1.3", st.CurveID, st.Version)
+		t.Fatalf("ZAP negotiated %v / 0x%x / alpn=%q, want MLKEM1024 / TLS 1.3 / empty ALPN",
+			st.CurveID, st.Version, st.NegotiatedProtocol)
 	}
-	var req fasthttp.Request
-	req.SetRequestURI("http://egress/v1/health")
-	req.Header.SetMethod(http.MethodGet)
-	req.Header.Set("Authorization", "Bearer "+jwtTok)
-	frame, err := zaphttp.MarshalRequest(&req)
-	if err != nil {
-		_ = conn.Close()
-		t.Fatalf("marshal ZAP request: %v", err)
-	}
-	var hdr [4]byte
-	binary.BigEndian.PutUint32(hdr[:], uint32(len(frame)))
-	if _, err := conn.Write(append(hdr[:], frame...)); err != nil {
-		_ = conn.Close()
-		t.Fatalf("write ZAP frame: %v", err)
-	}
-	if _, err := io.ReadFull(conn, hdr[:]); err != nil {
-		_ = conn.Close()
-		t.Fatalf("read ZAP response length: %v", err)
-	}
-	respBuf := make([]byte, binary.BigEndian.Uint32(hdr[:]))
-	if _, err := io.ReadFull(conn, respBuf); err != nil {
-		_ = conn.Close()
-		t.Fatalf("read ZAP response frame: %v", err)
-	}
+	zresp, err := sendNativeUnaryZAP(conn, nativeOpRequest{
+		OpID: "GET /v1/health",
+		Headers: []nativeHeaderPair{
+			{Key: "Host", Value: "egress.internal"},
+			{Key: "Authorization", Value: "Bearer " + jwtTok},
+		},
+	})
 	_ = conn.Close()
-	var zresp fasthttp.Response
-	if err := zaphttp.UnmarshalResponse(respBuf, &zresp); err != nil {
-		t.Fatalf("unmarshal ZAP response: %v", err)
+	if err != nil {
+		t.Fatalf("native ZAP /v1/health exchange: %v", err)
 	}
-	if zresp.StatusCode() != http.StatusOK || !strings.Contains(string(zresp.Body()), `"ready":true`) {
-		t.Fatalf("ZAP /v1/health = %d %s", zresp.StatusCode(), zresp.Body())
+	if zresp.Status != http.StatusOK || !strings.Contains(string(zresp.Payload), `"ready":true`) {
+		t.Fatalf("ZAP /v1/health = %d %s", zresp.Status, zresp.Payload)
 	}
 
 	// 3. Classical curves AND hybrid curves (including X25519MLKEM768) MUST be rejected fail-closed.
@@ -301,8 +308,14 @@ func TestPQTLSListenersEnforceMLKEMAndMLDSAOnZAPAndHTTPS(t *testing.T) {
 			tls.SecP256r1MLKEM768, tls.SecP384r1MLKEM1024,
 		}},
 	} {
-		downgradeCfg := zapClientTLS.Clone()
-		downgradeCfg.CurvePreferences = tc.curves
+		downgradeCfg := &tls.Config{
+			ServerName:       "egress.internal",
+			RootCAs:          pki.caPool,
+			Certificates:     []tls.Certificate{pki.pair},
+			MinVersion:       tls.VersionTLS13,
+			MaxVersion:       tls.VersionTLS13,
+			CurvePreferences: tc.curves,
+		}
 		for _, target := range []string{zapAddr, httpsAddr} {
 			cc, err := tls.DialWithDialer(&net.Dialer{Timeout: 3 * time.Second}, "tcp", target, downgradeCfg)
 			if err == nil {
@@ -371,71 +384,65 @@ func TestPQTLS_ZAP_WithExplicitPlaintextHTTP8080(t *testing.T) {
 		t.Fatalf("HTTP /v1/health = %d %s", resp.StatusCode, body)
 	}
 
-	// 2. ZAP listener simultaneously enforces Pure-PQ mTLS 1.3 (MLKEM1024 + ML-DSA-65).
-	zapClientTLS := &tls.Config{
+	// 2. ZAP listener simultaneously enforces Pure-PQ mTLS 1.3 (MLKEM1024 + ML-DSA-65, NextProtos nil).
+	zapClientTLS := transport.PurePQTLSConfig(&tls.Config{
 		ServerName:       "egress.internal",
 		RootCAs:          pki.caPool,
 		Certificates:     []tls.Certificate{pki.pair},
 		MinVersion:       tls.VersionTLS13,
 		MaxVersion:       tls.VersionTLS13,
 		CurvePreferences: []tls.CurveID{tls.MLKEM1024},
-	}
+		NextProtos:       nil,
+	})
 	conn, err := tls.DialWithDialer(&net.Dialer{Timeout: 3 * time.Second}, "tcp", zapAddr, zapClientTLS)
 	if err != nil {
 		t.Fatalf("ZAP Pure-PQ mTLS dial failed: %v", err)
 	}
 	defer conn.Close()
-	if st := conn.ConnectionState(); st.CurveID != tls.MLKEM1024 || st.Version != tls.VersionTLS13 {
-		t.Fatalf("ZAP negotiated %v / 0x%x, want MLKEM1024 / TLS 1.3", st.CurveID, st.Version)
+	if st := conn.ConnectionState(); st.CurveID != tls.MLKEM1024 || st.Version != tls.VersionTLS13 || st.NegotiatedProtocol != "" {
+		t.Fatalf("ZAP negotiated %v / 0x%x / alpn=%q, want MLKEM1024 / TLS 1.3 / empty ALPN",
+			st.CurveID, st.Version, st.NegotiatedProtocol)
 	}
-	var zreq fasthttp.Request
-	zreq.SetRequestURI("http://egress/healthz")
-	zreq.Header.SetMethod(http.MethodGet)
-	frame, err := zaphttp.MarshalRequest(&zreq)
+	zresp, err := sendNativeUnaryZAP(conn, nativeOpRequest{
+		OpID:    "GET /healthz",
+		Headers: []nativeHeaderPair{{Key: "Host", Value: "egress.internal"}},
+	})
 	if err != nil {
-		t.Fatalf("marshal ZAP request: %v", err)
+		t.Fatalf("native ZAP /healthz: %v", err)
 	}
-	var hdr [4]byte
-	binary.BigEndian.PutUint32(hdr[:], uint32(len(frame)))
-	if _, err := conn.Write(append(hdr[:], frame...)); err != nil {
-		t.Fatalf("write ZAP frame: %v", err)
-	}
-	if _, err := io.ReadFull(conn, hdr[:]); err != nil {
-		t.Fatalf("read ZAP length: %v", err)
-	}
-	respBuf := make([]byte, binary.BigEndian.Uint32(hdr[:]))
-	if _, err := io.ReadFull(conn, respBuf); err != nil {
-		t.Fatalf("read ZAP response: %v", err)
-	}
-	var zresp fasthttp.Response
-	if err := zaphttp.UnmarshalResponse(respBuf, &zresp); err != nil {
-		t.Fatalf("unmarshal ZAP response: %v", err)
-	}
-	if zresp.StatusCode() != http.StatusOK || !strings.Contains(string(zresp.Body()), `"status":"ok"`) {
-		t.Fatalf("ZAP /healthz = %d %s", zresp.StatusCode(), zresp.Body())
+	if zresp.Status != http.StatusOK || !strings.Contains(string(zresp.Payload), `"status":"ok"`) {
+		t.Fatalf("ZAP /healthz = %d %s", zresp.Status, zresp.Payload)
 	}
 
 	// 3. Classical P-256 / X25519 still rejected on ZAP listener.
-	classicalCfg := zapClientTLS.Clone()
-	classicalCfg.CurvePreferences = []tls.CurveID{tls.CurveP256, tls.X25519}
+	classicalCfg := &tls.Config{
+		ServerName:       "egress.internal",
+		RootCAs:          pki.caPool,
+		Certificates:     []tls.Certificate{pki.pair},
+		MinVersion:       tls.VersionTLS13,
+		MaxVersion:       tls.VersionTLS13,
+		CurvePreferences: []tls.CurveID{tls.CurveP256, tls.X25519},
+	}
 	if cc, err := tls.DialWithDialer(&net.Dialer{Timeout: 3 * time.Second}, "tcp", zapAddr, classicalCfg); err == nil {
 		_ = cc.Close()
 		t.Fatal("classical P-256/X25519 handshake unexpectedly succeeded on ZAP listener")
 	}
 }
 
-func TestPQZAPServerALPNMuxStreamCoexistsWithLegacy(t *testing.T) {
+func TestPQZAPServerNativeBinaryUnaryAndStreaming(t *testing.T) {
 	pki := makeTestMLDSAPKI(t)
 	tlsCfg, err := loadPQTLSServerConfig(pki.certFile, pki.keyFile, pki.caFile)
 	if err != nil {
 		t.Fatalf("loadPQTLSServerConfig: %v", err)
+	}
+	if len(tlsCfg.NextProtos) != 0 {
+		t.Fatalf("NextProtos = %v, want nil", tlsCfg.NextProtos)
 	}
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
 	addr := ln.Addr().String()
-	_ = ln.Close()
 
 	h := func(ctx *fasthttp.RequestCtx) {
 		if string(ctx.Path()) == "/stream" {
@@ -452,116 +459,110 @@ func TestPQZAPServerALPNMuxStreamCoexistsWithLegacy(t *testing.T) {
 		}
 		ctx.SetStatusCode(fasthttp.StatusOK)
 		ctx.Response.Header.SetContentType("application/json")
-		ctx.SetBodyString(`{"ok":true}`)
+		ctx.SetBodyString(`{"ok":true,"host":"` + string(ctx.Host()) + `"}`)
 	}
 
 	srv := &pqZAPServer{
 		addr:    addr,
 		tlsCfg:  tlsCfg,
 		handler: h,
-		srv:     &zaphttp.Server{Network: "tcp", Addr: addr, Handler: h},
 	}
-	go func() { _ = srv.ListenAndServe() }()
+	go func() { _ = srv.serve(ln) }()
 	defer func() { _ = srv.Close() }()
 
-	for i := 0; i < 40; i++ {
-		if c, derr := net.DialTimeout("tcp", addr, 50*time.Millisecond); derr == nil {
-			_ = c.Close()
-			break
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
-
-	// 1. Modern ALPN "zap-stream/1" multiplexed Pure-PQ client (4 lanes, 32 concurrent streams).
-	muxCfg := transport.PurePQTLSConfig(&tls.Config{
-		Certificates: []tls.Certificate{pki.pair},
-		RootCAs:      pki.caPool,
-		ServerName:   "localhost",
-		NextProtos:   []string{zapStreamALPN},
-	})
-	conn, err := transport.DialStripedPurePQ("tcp", addr, muxCfg, 4)
+	// 1. Concurrent Pure Native Binary PQ ZAP streaming + unary clients via purePQZAPTransport.
+	rt, err := newPurePQZAPTransport(pki.certFile, pki.keyFile, pki.caFile, nil)
 	if err != nil {
-		t.Fatalf("DialStripedPurePQ: %v", err)
+		t.Fatalf("newPurePQZAPTransport: %v", err)
 	}
-	defer conn.Close()
-	if st := conn.TLS(); st == nil || st.NegotiatedProtocol != zapStreamALPN {
-		t.Fatalf("NegotiatedProtocol = %v, want %q", st, zapStreamALPN)
-	}
-
-	var req fasthttp.Request
-	req.Header.SetMethod(http.MethodPost)
-	req.SetRequestURI("/stream")
-	req.Header.SetHost("localhost")
-	reqBytes, err := zaphttp.MarshalRequest(&req)
-	if err != nil {
-		t.Fatal(err)
-	}
+	defer rt.CloseIdleConnections()
+	hc := &http.Client{Timeout: 5 * time.Second, Transport: rt}
 
 	var wg sync.WaitGroup
 	errCh := make(chan error, 32)
-	for i := 0; i < 32; i++ {
+	for i := 0; i < 16; i++ {
 		wg.Add(1)
-		go func() {
+		go func(idx int) {
 			defer wg.Done()
-			st, err := conn.OpenStream(1, reqBytes)
+			scheme := "zap+pq"
+			if idx%2 == 1 {
+				scheme = "zap+native+pq"
+			}
+			req, _ := http.NewRequest(http.MethodPost, scheme+"://"+addr+"/stream", nil)
+			req.Host = "localhost"
+			req.Header.Set("Accept", "text/event-stream")
+			resp, err := hc.Do(req)
 			if err != nil {
 				errCh <- err
 				return
 			}
-			defer func() { _ = st.CloseSend() }()
-			head, err := st.Recv()
+			body, err := io.ReadAll(resp.Body)
+			_ = resp.Body.Close()
 			if err != nil {
 				errCh <- err
 				return
 			}
-			var fresp fasthttp.Response
-			if err := zaphttp.UnmarshalResponseHead(head, &fresp); err != nil {
-				errCh <- err
+			if resp.StatusCode != http.StatusOK {
+				errCh <- fmt.Errorf("stream status = %d", resp.StatusCode)
 				return
 			}
-			var buf bytes.Buffer
-			for {
-				chunk, err := st.Recv()
-				if err == io.EOF {
-					break
-				}
-				if err != nil {
-					errCh <- err
-					return
-				}
-				buf.Write(chunk)
+			if resp.TLS == nil || resp.TLS.CurveID != tls.MLKEM1024 || resp.TLS.NegotiatedProtocol != "" {
+				errCh <- fmt.Errorf("unexpected TLS state: %+v", resp.TLS)
+				return
 			}
-			if bytes.Count(buf.Bytes(), []byte("chunk-")) != 8 || !bytes.Contains(buf.Bytes(), []byte("[DONE]")) {
-				errCh <- fmt.Errorf("truncated stream: %q", buf.String())
+			if bytes.Count(body, []byte("chunk-")) != 8 || !bytes.Contains(body, []byte("[DONE]")) {
+				errCh <- fmt.Errorf("truncated stream: %q", string(body))
 			}
-		}()
+		}(i)
 	}
 	wg.Wait()
 	close(errCh)
 	for err := range errCh {
-		t.Fatalf("mux stream error: %v", err)
+		t.Fatalf("native stream error: %v", err)
 	}
 
-	// 2. Legacy zaphttp client (no ALPN) still works on the exact same port.
-	legacyCfg := transport.PurePQTLSConfig(&tls.Config{
+	// 2. Unary request preserves Host and rejects non-0x82 frames cleanly.
+	req, _ := http.NewRequest(http.MethodGet, "zap+native+pq://"+addr+"/healthz", nil)
+	req.Host = "egress.zt"
+	resp, err := hc.Do(req)
+	if err != nil {
+		t.Fatalf("unary zap+native+pq: %v", err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || string(body) != `{"ok":true,"host":"egress.zt"}` {
+		t.Fatalf("unary resp = %d %q", resp.StatusCode, string(body))
+	}
+
+	// 3. Raw non-ZAP / malformed frame returns 400 Bad Request fail-closed.
+	rawTLS := transport.PurePQTLSConfig(&tls.Config{
 		Certificates: []tls.Certificate{pki.pair},
 		RootCAs:      pki.caPool,
 		ServerName:   "localhost",
+		NextProtos:   nil,
 	})
-	tr := zaphttp.Dial("tcp", addr)
-	tr.SetDialContext(func(ctx context.Context, network, a string) (net.Conn, error) {
-		return (&tls.Dialer{Config: legacyCfg}).DialContext(ctx, network, a)
-	})
-	defer tr.CloseIdleConnections()
-	var lreq fasthttp.Request
-	lreq.Header.SetMethod(http.MethodGet)
-	lreq.SetRequestURI("/healthz")
-	lreq.Header.SetHost("localhost")
-	var lresp fasthttp.Response
-	if err := tr.Do(&lreq, &lresp); err != nil {
-		t.Fatalf("legacy zaphttp Do failed: %v", err)
+	cc, err := tls.DialWithDialer(&net.Dialer{Timeout: 3 * time.Second}, "tcp", addr, rawTLS)
+	if err != nil {
+		t.Fatalf("dial raw Pure-PQ: %v", err)
 	}
-	if lresp.StatusCode() != http.StatusOK || string(lresp.Body()) != `{"ok":true}` {
-		t.Fatalf("legacy zaphttp resp = %d %q", lresp.StatusCode(), string(lresp.Body()))
+	defer cc.Close()
+	if _, err := writeNativeZAPFrame(cc, nil, []byte("not-a-valid-zap-frame")); err != nil {
+		t.Fatalf("write malformed frame: %v", err)
+	}
+	br := bufio.NewReader(cc)
+	rbuf, err := readNativeZAPFrameInto(br, nil, maxNativeZAPFrame)
+	if err != nil {
+		t.Fatalf("read error OpResponse: %v", err)
+	}
+	errMsg, err := zaplib.Parse(rbuf)
+	if err != nil {
+		t.Fatalf("parse error OpResponse: %v", err)
+	}
+	errResp, err := readNativeOpResponse(errMsg)
+	if err != nil {
+		t.Fatalf("readNativeOpResponse: %v", err)
+	}
+	if errResp.Status != http.StatusBadRequest {
+		t.Fatalf("malformed frame status = %d, want 400", errResp.Status)
 	}
 }

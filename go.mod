@@ -16,6 +16,7 @@ require (
 	lux.network/crypto v1.20.18
 	lux.network/keys v1.4.5
 	lux.network/kms v1.12.29
+	lux.network/zap v1.2.13
 	zap-proto.io/go v1.9.10
 	zap-proto.io/http v0.3.14
 	zap-proto.io/zip v1.37.51
@@ -228,7 +229,6 @@ require (
 	lux.network/mock v0.2.1 // indirect
 	lux.network/sampler v1.2.1 // indirect
 	lux.network/tls v1.1.3 // indirect
-	lux.network/zap v1.2.13 // indirect
 	lux.network/zapdb v1.10.8 // indirect
 	nhooyr.io/websocket v1.8.17 // indirect
 	zap-proto.io/fiber/v3 v3.4.2 // indirect

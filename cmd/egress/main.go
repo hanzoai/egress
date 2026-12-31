@@ -52,9 +52,9 @@ func main() {
 	defer func() { _ = server.Close() }()
 	log.Info("serving", "listen", cfg.Listen, "http_listen", cfg.HTTPListen,
 		"pq_tls", cfg.TLSCert != "", "pq_mtls", cfg.TLSCA != "",
-		"jwks_zap_pq", strings.HasPrefix(strings.ToLower(cfg.JWKS), "zap+pq://"),
-		"kms_zap_pq", strings.HasPrefix(strings.ToLower(cfg.KMS), "zap+pq://"),
-		"iam_zap_pq", strings.HasPrefix(strings.ToLower(cfg.IAM), "zap+pq://"),
+		"jwks_zap_pq", isZAPPQEndpoint(cfg.JWKS),
+		"kms_zap_pq", isZAPPQEndpoint(cfg.KMS),
+		"iam_zap_pq", isZAPPQEndpoint(cfg.IAM),
 		"issuer", cfg.Issuer, "kms", cfg.KMS, "kms_env", cfg.KMSEnv,
 		"policy_routes", server.RouteCount(),
 		"memory", "locked", "memory_encryption", egress.MemoryEncryption())
@@ -62,6 +62,11 @@ func main() {
 		log.Error("stopped", "error", err.Error())
 		os.Exit(1)
 	}
+}
+
+func isZAPPQEndpoint(raw string) bool {
+	s := strings.ToLower(strings.TrimSpace(raw))
+	return strings.HasPrefix(s, "zap+pq://") || strings.HasPrefix(s, "zap+native+pq://")
 }
 
 // mint makes the pair this host is known by, and puts each half where it

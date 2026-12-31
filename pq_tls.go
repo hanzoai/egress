@@ -1,29 +1,32 @@
 package egress
 
 import (
+	"bufio"
 	"bytes"
+	"context"
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/pem"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"net"
 	"os"
+	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/valyala/fasthttp"
+	zaplib "lux.network/zap"
 	"zap-proto.io/go/transport"
-	zaphttp "zap-proto.io/http"
 	"zap-proto.io/zip"
 )
 
 const (
 	schemeZAPPQTLS         = "egress-zap-pqtls"
 	schemeHTTPSPQTLS       = "egress-https-pqtls"
-	zapStreamALPN          = "zap-stream/1"
+	zapHandshakeTimeout    = 10 * time.Second
 	zapTCPBufBytes         = 4 << 20
 	zapDirectStreamKey     = "_egress_zap_stream"
 	zapDirectStreamDoneKey = "_egress_zap_stream_done"
@@ -35,6 +38,8 @@ func tuneTCPConn(nc net.Conn) {
 		return
 	}
 	_ = tc.SetNoDelay(true)
+	_ = tc.SetKeepAlive(true)
+	_ = tc.SetKeepAlivePeriod(30 * time.Second)
 	_ = tc.SetReadBuffer(zapTCPBufBytes)
 	_ = tc.SetWriteBuffer(zapTCPBufBytes)
 }
@@ -56,8 +61,8 @@ var (
 	pqTransportOnce sync.Once
 	pqTLSByAddr     sync.Map // string (scheme+"://"+addr) -> *tls.Config
 
-	muxCtxPool = sync.Pool{
-		New: func() any { return &fasthttp.RequestCtx{} },
+	nativeCtxPool = sync.Pool{
+		New: func() any { return new(fasthttp.RequestCtx) },
 	}
 )
 
@@ -71,11 +76,6 @@ func ensurePQTransports() {
 					addr:    addr,
 					tlsCfg:  tlsCfg,
 					handler: h,
-					srv: &zaphttp.Server{
-						Network: zip.NetworkOf(addr),
-						Addr:    addr,
-						Handler: h,
-					},
 				}
 			},
 		})
@@ -107,8 +107,9 @@ func registerPQTLSAddr(scheme, addr string, tlsCfg *tls.Config, cleanups *[]func
 // loadPQTLSServerConfig builds a fail-closed pure post-quantum TLS 1.3 server config:
 //   - TLS 1.3 only (MinVersion = MaxVersion = VersionTLS13)
 //   - Key exchange: FIPS 203 MLKEM1024 exclusively (zero hybrid, zero classical curves)
-//   - Certificates: FIPS 204 ML-DSA (ML-DSA-44/65/87) required on server chain,
+//   - Certificates: FIPS 204 ML-DSA-65/87 required on server chain,
 //     and on CA + client chains when caFile is provided for mTLS.
+//   - NextProtos: nil (Pure Native Binary PQ ZAP 0x82/0x83/0x84)
 func loadPQTLSServerConfig(certFile, keyFile, caFile string) (*tls.Config, error) {
 	if certFile == "" || keyFile == "" {
 		return nil, errors.New("egress: PQ-TLS requires both -tls-cert and -tls-key")
@@ -125,8 +126,8 @@ func loadPQTLSServerConfig(certFile, keyFile, caFile string) (*tls.Config, error
 		if err != nil {
 			return nil, fmt.Errorf("egress: parse PQ-TLS cert[%d]: %w", i, err)
 		}
-		if !transport.IsPQCert(c) {
-			return nil, fmt.Errorf("egress: PQ-TLS cert[%d] uses %v/%v, require FIPS 204 ML-DSA", i, c.PublicKeyAlgorithm, c.SignatureAlgorithm)
+		if err := verifyStrictPQMLDSACert(c, fmt.Sprintf("PQ-TLS cert[%d]", i)); err != nil {
+			return nil, err
 		}
 	}
 
@@ -136,11 +137,10 @@ func loadPQTLSServerConfig(certFile, keyFile, caFile string) (*tls.Config, error
 		MaxVersion:             tls.VersionTLS13,
 		CurvePreferences:       []tls.CurveID{tls.MLKEM1024},
 		SessionTicketsDisabled: true,
-		NextProtos:             []string{zapStreamALPN, "zap-http/1"},
+		NextProtos:             nil,
 	}
 
-	requireClientCert := caFile != ""
-	if requireClientCert {
+	if caFile != "" {
 		caData, err := os.ReadFile(caFile)
 		if err != nil {
 			return nil, fmt.Errorf("egress: read PQ-TLS CA %q: %w", caFile, err)
@@ -153,7 +153,18 @@ func loadPQTLSServerConfig(certFile, keyFile, caFile string) (*tls.Config, error
 		base.ClientAuth = tls.RequireAndVerifyClientCert
 	}
 
-	return transport.PurePQTLSConfig(base), nil
+	cfg := transport.PurePQTLSConfig(base)
+	prevVerify := cfg.VerifyConnection
+	cfg.VerifyConnection = func(cs tls.ConnectionState) error {
+		if err := checkPQTLSStateNoP256(&cs); err != nil {
+			return err
+		}
+		if prevVerify != nil {
+			return prevVerify(cs)
+		}
+		return nil
+	}
+	return cfg, nil
 }
 
 func parsePQCertPool(pemBytes []byte) (*x509.CertPool, error) {
@@ -169,9 +180,11 @@ func parsePQCertPool(pemBytes []byte) (*x509.CertPool, error) {
 		if err != nil {
 			return nil, fmt.Errorf("parse CA cert: %w", err)
 		}
-		if !cert.IsCA || !transport.IsPQCert(cert) {
-			return nil, fmt.Errorf("CA cert %q must be a FIPS 204 ML-DSA CA (got IsCA=%v, %v/%v)",
-				cert.Subject.CommonName, cert.IsCA, cert.PublicKeyAlgorithm, cert.SignatureAlgorithm)
+		if !cert.IsCA {
+			return nil, fmt.Errorf("CA cert %q must have IsCA=true", cert.Subject.CommonName)
+		}
+		if err := verifyStrictPQMLDSACert(cert, fmt.Sprintf("CA cert %q", cert.Subject.CommonName)); err != nil {
+			return nil, err
 		}
 		pool.AddCert(cert)
 		count++
@@ -183,17 +196,18 @@ func parsePQCertPool(pemBytes []byte) (*x509.CertPool, error) {
 	return pool, nil
 }
 
+// pqZAPServer serves Pure Native Binary PQ ZAP (0x82 OpRequest / 0x83
+// OpResponse / 0x84 StreamFrame, NextProtos nil) exclusively over Strict
+// Pure-PQ mTLS 1.3 (ML-KEM-1024 + FIPS 204 ML-DSA-65/87).
 type pqZAPServer struct {
 	addr    string
 	tlsCfg  *tls.Config
 	handler fasthttp.RequestHandler
-	srv     *zaphttp.Server
 
-	mu       sync.Mutex
-	ln       net.Listener
-	legacyLn *chanListener
-	muxConns map[transport.Conn]struct{}
-	closed   bool
+	mu     sync.Mutex
+	ln     net.Listener
+	conns  map[net.Conn]struct{}
+	closed bool
 }
 
 func (z *pqZAPServer) ListenAndServe() error {
@@ -201,27 +215,29 @@ func (z *pqZAPServer) ListenAndServe() error {
 	if err != nil {
 		return err
 	}
-	ln := transport.WrapPurePQListener(tcpTuningListener{Listener: rawLn}, z.tlsCfg)
-	legacyLn := newChanListener(rawLn.Addr())
+	return z.serve(tcpTuningListener{Listener: rawLn})
+}
 
+func (z *pqZAPServer) serve(ln net.Listener) error {
 	z.mu.Lock()
+	if z.closed {
+		z.mu.Unlock()
+		_ = ln.Close()
+		return nil
+	}
 	z.ln = ln
-	z.legacyLn = legacyLn
-	if z.muxConns == nil {
-		z.muxConns = make(map[transport.Conn]struct{})
+	if z.conns == nil {
+		z.conns = make(map[net.Conn]struct{})
 	}
 	z.mu.Unlock()
 
-	go func() { _ = z.srv.Serve(legacyLn) }()
-	defer func() { _ = legacyLn.Close() }()
-
 	for {
-		conn, err := ln.Accept()
+		raw, err := ln.Accept()
 		if err != nil {
 			z.mu.Lock()
 			closed := z.closed
 			z.mu.Unlock()
-			if closed {
+			if closed || errors.Is(err, net.ErrClosed) {
 				return nil
 			}
 			var nerr net.Error
@@ -230,199 +246,299 @@ func (z *pqZAPServer) ListenAndServe() error {
 			}
 			return err
 		}
-		go z.dispatchConn(conn, legacyLn)
+		go z.handleConn(raw)
 	}
 }
 
-func (z *pqZAPServer) dispatchConn(conn net.Conn, legacyLn *chanListener) {
-	tc, ok := conn.(*tls.Conn)
-	if !ok {
-		_ = conn.Close()
-		return
-	}
-	_ = tc.SetDeadline(time.Now().Add(10 * time.Second))
-	if err := tc.Handshake(); err != nil {
+func (z *pqZAPServer) handleConn(raw net.Conn) {
+	tc := tls.Server(raw, z.tlsCfg)
+	ctx, cancel := context.WithTimeout(context.Background(), zapHandshakeTimeout)
+	err := tc.HandshakeContext(ctx)
+	cancel()
+	if err != nil {
 		_ = tc.Close()
 		return
 	}
-	_ = tc.SetDeadline(time.Time{})
+	st := tc.ConnectionState()
+	if err := checkPQTLSStateNoP256(&st); err != nil {
+		_ = tc.Close()
+		return
+	}
+	if err := transport.VerifyPurePQTLSState(&st); err != nil {
+		_ = tc.Close()
+		return
+	}
 
-	if tc.ConnectionState().NegotiatedProtocol == zapStreamALPN {
-		var mcRef atomic.Pointer[transport.Conn]
-		mc := transport.NewStreamConn(tc, nil, z.streamHandler(tc, &mcRef))
-		mcRef.Store(&mc)
-		z.mu.Lock()
-		if z.closed {
-			z.mu.Unlock()
-			_ = mc.Close()
-			return
-		}
-		for existing := range z.muxConns {
-			if existing.IsClosed() {
-				delete(z.muxConns, existing)
-			}
-		}
-		z.muxConns[mc] = struct{}{}
+	z.mu.Lock()
+	if z.closed {
 		z.mu.Unlock()
+		_ = tc.Close()
 		return
 	}
-	if !legacyLn.enqueue(tc) {
+	z.conns[tc] = struct{}{}
+	z.mu.Unlock()
+	defer func() {
+		z.mu.Lock()
+		delete(z.conns, tc)
+		z.mu.Unlock()
 		_ = tc.Close()
-	}
-}
+	}()
 
-func (z *pqZAPServer) streamHandler(tc *tls.Conn, mcRef *atomic.Pointer[transport.Conn]) transport.StreamHandler {
-	return func(_ uint32, init []byte, s transport.Stream) {
-		ctx := muxCtxPool.Get().(*fasthttp.RequestCtx)
-		ctx.Init2(tc, nil, false)
-		ctx.Request.Reset()
-		ctx.Response.Reset()
-		ctx.ResetUserValues()
-		defer func() {
-			_ = ctx.Response.CloseBodyStream()
-			ctx.Request.Reset()
-			ctx.Response.Reset()
-			ctx.ResetUserValues()
-			muxCtxPool.Put(ctx)
-			if p := mcRef.Load(); p != nil && (*p).IsClosed() {
-				z.mu.Lock()
-				delete(z.muxConns, *p)
-				z.mu.Unlock()
-			}
-		}()
+	peer := &peerAddrConn{local: tc.LocalAddr(), remote: tc.RemoteAddr()}
+	br := bufio.NewReaderSize(tc, zapConnReadBufSize)
+	var rbuf, wbuf []byte
 
-		if err := zaphttp.UnmarshalRequest(init, &ctx.Request); err != nil {
-			var eresp fasthttp.Response
-			eresp.SetStatusCode(fasthttp.StatusBadRequest)
-			eresp.Header.SetContentType("text/plain; charset=utf-8")
-			eresp.SetBodyString("malformed request frame: " + err.Error())
-			if frame, merr := zaphttp.MarshalResponse(&eresp); merr == nil {
-				_ = s.Send(frame)
-			}
-			return
-		}
-
-		ctx.SetUserValue(zapDirectStreamKey, s)
-
-		func() {
-			defer func() {
-				if r := recover(); r != nil {
-					ctx.Response.Reset()
-					ctx.Response.SetStatusCode(fasthttp.StatusInternalServerError)
-					log.Printf("egress pq-zap: handler panic on %s %s: %v", ctx.Method(), ctx.RequestURI(), r)
-				}
-			}()
-			z.handler(ctx)
-		}()
-
-		if done, _ := ctx.UserValue(zapDirectStreamDoneKey).(bool); done {
-			return
-		}
-
-		if ctx.Response.IsBodyStream() {
-			head, err := zaphttp.MarshalResponseHead(&ctx.Response)
-			if err != nil {
-				return
-			}
-			if err := s.Send(head); err != nil {
-				return
-			}
-			cw := &muxStreamChunkWriter{s: s}
-			_ = ctx.Response.BodyWriteTo(cw)
-			return
-		}
-
-		frame, err := zaphttp.MarshalResponse(&ctx.Response)
+	for {
+		rbuf, err = readNativeZAPFrameInto(br, rbuf, maxNativeZAPFrame)
 		if err != nil {
 			return
 		}
-		_ = s.Send(frame)
+		msg, err := zaplib.Parse(rbuf)
+		if err != nil {
+			wbuf, _ = writeNativeZAPFrame(tc, wbuf, buildNativeOpResponse(fasthttp.StatusBadRequest, 0,
+				[]nativeHeaderPair{{Key: "Content-Type", Value: "text/plain; charset=utf-8"}},
+				[]byte("malformed ZAP frame: "+err.Error())))
+			return
+		}
+		opReq, err := readNativeOpRequest(msg)
+		if err != nil {
+			wbuf, _ = writeNativeZAPFrame(tc, wbuf, buildNativeOpResponse(fasthttp.StatusBadRequest, 0,
+				[]nativeHeaderPair{{Key: "Content-Type", Value: "text/plain; charset=utf-8"}},
+				[]byte("malformed OpRequest: "+err.Error())))
+			continue
+		}
+		var writeErr error
+		wbuf, writeErr = z.serveOp(tc, peer, opReq, wbuf)
+		if writeErr != nil {
+			return
+		}
 	}
 }
 
-type muxStreamChunkWriter struct {
-	s   transport.Stream
-	err error
+func (z *pqZAPServer) serveOp(w io.Writer, peer net.Conn, opReq nativeOpRequest, wbuf []byte) ([]byte, error) {
+	ctx := nativeCtxPool.Get().(*fasthttp.RequestCtx)
+	ctx.Init2(peer, nil, false)
+	ctx.Request.Reset()
+	ctx.Response.Reset()
+	ctx.ResetUserValues()
+	defer func() {
+		_ = ctx.Response.CloseBodyStream()
+		ctx.Request.Reset()
+		ctx.Response.Reset()
+		ctx.ResetUserValues()
+		nativeCtxPool.Put(ctx)
+	}()
+
+	method, uri, ok := strings.Cut(opReq.OpID, " ")
+	if !ok {
+		method = fasthttp.MethodGet
+		uri = opReq.OpID
+	}
+	if method == "" {
+		method = fasthttp.MethodGet
+	}
+	if uri == "" {
+		uri = "/"
+	}
+	ctx.Request.Header.SetMethod(method)
+	ctx.Request.SetRequestURI(uri)
+
+	if len(opReq.Headers) > 0 {
+		seen := make(map[string]struct{}, len(opReq.Headers))
+		for _, kv := range opReq.Headers {
+			if strings.EqualFold(kv.Key, "Host") {
+				ctx.Request.Header.SetHost(kv.Value)
+				continue
+			}
+			lk := strings.ToLower(kv.Key)
+			if _, dup := seen[lk]; !dup {
+				seen[lk] = struct{}{}
+				ctx.Request.Header.Set(kv.Key, kv.Value)
+			} else {
+				ctx.Request.Header.Add(kv.Key, kv.Value)
+			}
+		}
+	}
+	if len(opReq.Payload) > 0 {
+		ctx.Request.SetBodyRaw(opReq.Payload)
+	}
+
+	direct := &nativeZAPDirectStream{
+		w:        w,
+		wbuf:     wbuf,
+		streamID: opReq.StreamID,
+	}
+	ctx.SetUserValue(zapDirectStreamKey, direct)
+
+	func() {
+		defer func() {
+			if r := recover(); r != nil {
+				ctx.Response.Reset()
+				ctx.Response.SetStatusCode(fasthttp.StatusInternalServerError)
+				log.Printf("egress native-pq-zap: handler panic on %s %s: %v", ctx.Method(), ctx.RequestURI(), r)
+			}
+		}()
+		z.handler(ctx)
+	}()
+
+	if done, _ := ctx.UserValue(zapDirectStreamDoneKey).(bool); done {
+		if direct.headSent && !direct.finished && direct.err == nil {
+			_ = direct.finish()
+		}
+		return direct.wbuf, direct.err
+	}
+
+	wbuf = direct.wbuf
+	hdrs := collectFastHTTPRespHeaders(&ctx.Response.Header)
+	status := uint32(ctx.Response.StatusCode())
+	if status == 0 {
+		status = fasthttp.StatusOK
+	}
+
+	if ctx.Response.IsBodyStream() {
+		if err := direct.sendHead(&ctx.Response); err != nil {
+			return direct.wbuf, err
+		}
+		err := ctx.Response.BodyWriteTo(direct)
+		if err != nil {
+			return direct.wbuf, err
+		}
+		if direct.err != nil {
+			return direct.wbuf, direct.err
+		}
+		if err := direct.finish(); err != nil {
+			return direct.wbuf, err
+		}
+		return direct.wbuf, nil
+	}
+
+	respBytes := buildNativeOpResponse(status, 0, hdrs, ctx.Response.Body())
+	return writeNativeZAPFrame(w, wbuf, respBytes)
 }
 
-func (w *muxStreamChunkWriter) Write(p []byte) (int, error) {
-	if w.err != nil {
-		return 0, w.err
+func (z *pqZAPServer) Close() error {
+	z.mu.Lock()
+	if z.closed {
+		z.mu.Unlock()
+		return nil
+	}
+	z.closed = true
+	ln := z.ln
+	conns := make([]net.Conn, 0, len(z.conns))
+	for c := range z.conns {
+		conns = append(conns, c)
+	}
+	z.conns = nil
+	z.mu.Unlock()
+
+	var firstErr error
+	if ln != nil {
+		if err := ln.Close(); err != nil && !errors.Is(err, net.ErrClosed) {
+			firstErr = err
+		}
+	}
+	for _, c := range conns {
+		_ = c.Close()
+	}
+	return firstErr
+}
+
+// nativeZAPDirectStream writes one streaming OpResponse (0x83, edgeFlagStreaming)
+// followed by incremental StreamFrame (0x84, streamFlagData[|streamFlagSSE])
+// chunks and a terminal StreamFrame (0x84, streamFlagEnd) directly onto the
+// Pure-PQ TLS connection without an io.Pipe or extra goroutine.
+type nativeZAPDirectStream struct {
+	w        io.Writer
+	wbuf     []byte
+	streamID string
+	flags    uint32
+	seq      uint64
+	headSent bool
+	finished bool
+	err      error
+}
+
+func (s *nativeZAPDirectStream) sendHead(resp *fasthttp.Response) error {
+	if s.err != nil {
+		return s.err
+	}
+	status := uint32(resp.StatusCode())
+	if status == 0 {
+		status = fasthttp.StatusOK
+	}
+	hdrs := collectFastHTTPRespHeaders(&resp.Header)
+	s.flags = streamFlagData
+	if strings.HasPrefix(strings.ToLower(string(resp.Header.ContentType())), "text/event-stream") {
+		s.flags |= streamFlagSSE
+	}
+	head := buildNativeOpResponse(status, edgeFlagStreaming, hdrs, nil)
+	var err error
+	s.wbuf, err = writeNativeZAPFrame(s.w, s.wbuf, head)
+	if err != nil {
+		s.err = err
+		return err
+	}
+	s.headSent = true
+	return nil
+}
+
+func (s *nativeZAPDirectStream) Write(p []byte) (int, error) {
+	if s.err != nil {
+		return 0, s.err
 	}
 	if len(p) == 0 {
 		return 0, nil
 	}
-	if err := w.s.Send(p); err != nil {
-		w.err = err
+	s.seq++
+	raw := buildNativeStreamFrame(s.streamID, s.seq, s.flags, p)
+	var err error
+	s.wbuf, err = writeNativeZAPFrame(s.w, s.wbuf, raw)
+	if err != nil {
+		s.err = err
 		return 0, err
 	}
 	return len(p), nil
 }
 
-func (z *pqZAPServer) Close() error {
-	z.mu.Lock()
-	z.closed = true
-	ln := z.ln
-	legacyLn := z.legacyLn
-	conns := make([]transport.Conn, 0, len(z.muxConns))
-	for c := range z.muxConns {
-		conns = append(conns, c)
+func (s *nativeZAPDirectStream) finish() error {
+	if s.finished || s.err != nil {
+		return s.err
 	}
-	clear(z.muxConns)
-	z.mu.Unlock()
-
-	for _, c := range conns {
-		_ = c.Close()
-	}
-	if legacyLn != nil {
-		_ = legacyLn.Close()
-	}
-	_ = z.srv.Close()
-	if ln != nil {
-		return ln.Close()
+	s.finished = true
+	s.seq++
+	endBytes := buildNativeStreamFrame(s.streamID, s.seq, streamFlagEnd, nil)
+	var err error
+	s.wbuf, err = writeNativeZAPFrame(s.w, s.wbuf, endBytes)
+	if err != nil {
+		s.err = err
+		return err
 	}
 	return nil
 }
 
-type chanListener struct {
-	addr net.Addr
-	ch   chan net.Conn
-	done chan struct{}
-	once sync.Once
+func collectFastHTTPRespHeaders(h *fasthttp.ResponseHeader) []nativeHeaderPair {
+	pairs := make([]nativeHeaderPair, 0, 8)
+	h.VisitAll(func(k, v []byte) {
+		pairs = append(pairs, nativeHeaderPair{Key: string(k), Value: string(v)})
+	})
+	return pairs
 }
 
-func newChanListener(addr net.Addr) *chanListener {
-	return &chanListener{
-		addr: addr,
-		ch:   make(chan net.Conn, 64),
-		done: make(chan struct{}),
-	}
+// peerAddrConn supplies LocalAddr/RemoteAddr to fasthttp.RequestCtx.Init2
+// without touching the underlying TLS connection.
+type peerAddrConn struct {
+	local  net.Addr
+	remote net.Addr
 }
 
-func (l *chanListener) enqueue(c net.Conn) bool {
-	select {
-	case <-l.done:
-		return false
-	case l.ch <- c:
-		return true
-	}
-}
-
-func (l *chanListener) Accept() (net.Conn, error) {
-	select {
-	case c := <-l.ch:
-		return c, nil
-	case <-l.done:
-		return nil, net.ErrClosed
-	}
-}
-
-func (l *chanListener) Close() error {
-	l.once.Do(func() { close(l.done) })
-	return nil
-}
-
-func (l *chanListener) Addr() net.Addr { return l.addr }
+func (c *peerAddrConn) Read([]byte) (int, error)         { return 0, io.EOF }
+func (c *peerAddrConn) Write([]byte) (int, error)        { return 0, io.ErrClosedPipe }
+func (c *peerAddrConn) Close() error                     { return nil }
+func (c *peerAddrConn) LocalAddr() net.Addr              { return c.local }
+func (c *peerAddrConn) RemoteAddr() net.Addr             { return c.remote }
+func (c *peerAddrConn) SetDeadline(time.Time) error      { return nil }
+func (c *peerAddrConn) SetReadDeadline(time.Time) error  { return nil }
+func (c *peerAddrConn) SetWriteDeadline(time.Time) error { return nil }
 
 type pqHTTPServer struct {
 	addr   string

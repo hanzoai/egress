@@ -12,8 +12,6 @@ import (
 	"sync"
 	"time"
 
-	"zap-proto.io/go/transport"
-	zaphttp "zap-proto.io/http"
 	"zap-proto.io/zip"
 )
 
@@ -285,27 +283,24 @@ func (s *Server) route(c *zip.Ctx) error {
 
 		// Direct ZAP stream fast path: bypass fasthttp.SendStreamWriter's
 		// io.Pipe + extra goroutine hop completely by writing straight into
-		// the Pure-PQ transport.Stream via a pooled 16 KiB-aligned bufio.Writer.
+		// the Pure Native Binary PQ ZAP stream (0x83 + 0x84) via a pooled
+		// 16 KiB-aligned bufio.Writer.
 		if fctx := c.Fiber().RequestCtx(); fctx != nil {
-			if rawStream, ok := fctx.UserValue(zapDirectStreamKey).(transport.Stream); ok && rawStream != nil {
+			if rawStream, ok := fctx.UserValue(zapDirectStreamKey).(*nativeZAPDirectStream); ok && rawStream != nil {
 				defer cancel()
 				defer func() { _ = upBody.Close() }()
 
-				head, herr := zaphttp.MarshalResponseHead(&fctx.Response)
-				if herr != nil {
-					return herr
-				}
 				fctx.SetUserValue(zapDirectStreamDoneKey, true)
-				if serr := rawStream.Send(head); serr != nil {
+				if serr := rawStream.sendHead(&fctx.Response); serr != nil {
 					emitAllowAudit()
 					return nil
 				}
-				cw := muxStreamChunkWriter{s: rawStream}
 				zw := zapStreamWriterPool.Get().(*bufio.Writer)
-				zw.Reset(&cw)
+				zw.Reset(rawStream)
 				streamScrubbedSSE(upBody, zw, scrubber, jn)
 				zw.Reset(nil)
 				zapStreamWriterPool.Put(zw)
+				_ = rawStream.finish()
 				emitAllowAudit()
 				return nil
 			}

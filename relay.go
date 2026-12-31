@@ -11,8 +11,6 @@ import (
 	"sync"
 	"time"
 
-	"zap-proto.io/go/transport"
-	zaphttp "zap-proto.io/http"
 	"zap-proto.io/zip"
 )
 
@@ -204,16 +202,12 @@ func (s *Server) relay(c *zip.Ctx) error {
 
 	// Direct ZAP stream fast path: bypass fasthttp's io.Pipe + extra goroutine.
 	if fctx := c.Fiber().RequestCtx(); fctx != nil {
-		if rawStream, ok := fctx.UserValue(zapDirectStreamKey).(transport.Stream); ok && rawStream != nil {
+		if rawStream, ok := fctx.UserValue(zapDirectStreamKey).(*nativeZAPDirectStream); ok && rawStream != nil {
 			defer cancel()
 			defer func() { _ = upBody.Close() }()
 
-			head, herr := zaphttp.MarshalResponseHead(&fctx.Response)
-			if herr != nil {
-				return herr
-			}
 			fctx.SetUserValue(zapDirectStreamDoneKey, true)
-			if serr := rawStream.Send(head); serr != nil {
+			if serr := rawStream.sendHead(&fctx.Response); serr != nil {
 				return nil
 			}
 			bp := relayCopyBufPool.Get().(*[]byte)
@@ -227,7 +221,7 @@ func (s *Server) relay(c *zip.Ctx) error {
 				n, rerr := upBody.Read(buf)
 				if n > 0 {
 					total += int64(n)
-					if serr := rawStream.Send(buf[:n]); serr != nil {
+					if _, serr := rawStream.Write(buf[:n]); serr != nil {
 						break
 					}
 				}
@@ -235,6 +229,7 @@ func (s *Server) relay(c *zip.Ctx) error {
 					break
 				}
 			}
+			_ = rawStream.finish()
 			s.log.Info("spend",
 				"decision", "allow", "destination", dest, "run", runID,
 				"org", p.Org, "principal", p.redacted(), "kind", p.Kind,

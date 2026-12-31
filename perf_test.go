@@ -22,9 +22,8 @@ import (
 	"time"
 
 	"github.com/hanzoai/jwt"
-	"github.com/valyala/fasthttp"
+	zaplib "lux.network/zap"
 	"zap-proto.io/go/transport"
-	zaphttp "zap-proto.io/http"
 	"zap-proto.io/zip"
 )
 
@@ -440,13 +439,13 @@ func TestDirectPurePQZAPStreamSSEAndMuxConnCleanup(t *testing.T) {
 		Certificates: []tls.Certificate{pki.pair},
 		RootCAs:      pki.caPool,
 		ServerName:   "localhost",
-		NextProtos:   []string{zapStreamALPN},
+		NextProtos:   nil,
 	})
 
-	var muxConn transport.Conn
+	var conn *tls.Conn
 	deadline := time.Now().Add(3 * time.Second)
 	for time.Now().Before(deadline) {
-		muxConn, err = transport.DialContextPurePQ(context.Background(), "tcp", addr, cliTLS)
+		conn, err = tls.DialWithDialer(&net.Dialer{Timeout: 500 * time.Millisecond}, "tcp", addr, cliTLS)
 		if err == nil {
 			break
 		}
@@ -455,45 +454,67 @@ func TestDirectPurePQZAPStreamSSEAndMuxConnCleanup(t *testing.T) {
 	if err != nil {
 		t.Fatalf("dial Pure-PQ ZAP server: %v", err)
 	}
-	defer func() { _ = muxConn.Close() }()
+	defer func() { _ = conn.Close() }()
 
 	tok := workloadToken(t, jwtKey, "hanzo", "hanzo-cloud")
-	var freq fasthttp.Request
-	freq.Header.SetMethod(http.MethodPost)
-	freq.SetRequestURI("http://" + addr + "/v1/route/llm/v1/chat/completions")
-	freq.Header.Set("Authorization", "Bearer "+tok)
-	freq.Header.Set("Content-Type", "application/json")
-	freq.SetBodyString(`{"model":"zen-4","stream":true}`)
-	reqFrame, err := zaphttp.MarshalRequest(&freq)
-	if err != nil {
-		t.Fatal(err)
+	reqFrame := buildNativeOpRequest(nativeOpRequest{
+		OpID:      http.MethodPost + " /v1/route/llm/v1/chat/completions",
+		EdgeFlags: edgeFlagStreaming,
+		StreamID:  "s-direct-1",
+		Headers: []nativeHeaderPair{
+			{Key: "Host", Value: addr},
+			{Key: "Authorization", Value: "Bearer " + tok},
+			{Key: "Content-Type", Value: "application/json"},
+			{Key: "Accept", Value: "text/event-stream"},
+		},
+		Payload: []byte(`{"model":"zen-4","stream":true}`),
+	})
+	if _, err := writeNativeZAPFrame(conn, nil, reqFrame); err != nil {
+		t.Fatalf("write OpRequest: %v", err)
 	}
 
-	stream, err := muxConn.OpenStream(1, reqFrame)
+	br := bufio.NewReader(conn)
+	headBytes, err := readNativeZAPFrameInto(br, nil, maxNativeZAPFrame)
 	if err != nil {
-		t.Fatalf("OpenStream: %v", err)
+		t.Fatalf("read OpResponse head: %v", err)
 	}
-	headFrame, err := stream.Recv()
+	headMsg, err := zaplib.Parse(headBytes)
 	if err != nil {
-		t.Fatalf("Recv head: %v", err)
+		t.Fatalf("parse OpResponse head: %v", err)
 	}
-	var fresp fasthttp.Response
-	if err := zaphttp.UnmarshalResponseHead(headFrame, &fresp); err != nil {
-		t.Fatalf("UnmarshalResponseHead: %v", err)
+	opResp, err := readNativeOpResponse(headMsg)
+	if err != nil {
+		t.Fatalf("readNativeOpResponse: %v", err)
 	}
-	if fresp.StatusCode() != http.StatusOK {
-		t.Fatalf("status = %d, want 200", fresp.StatusCode())
+	if opResp.Status != http.StatusOK {
+		t.Fatalf("status = %d, want 200", opResp.Status)
+	}
+	if opResp.EdgeFlags&edgeFlagStreaming == 0 {
+		t.Fatalf("expected edgeFlagStreaming on direct SSE OpResponse, got flags=0x%x", opResp.EdgeFlags)
 	}
 	var body bytes.Buffer
+	if len(opResp.Payload) > 0 {
+		body.Write(opResp.Payload)
+	}
 	for {
-		chunk, rerr := stream.Recv()
-		if errors.Is(rerr, io.EOF) {
+		chunkBytes, rerr := readNativeZAPFrameInto(br, nil, maxNativeZAPFrame)
+		if rerr != nil {
+			t.Fatalf("read StreamFrame: %v", rerr)
+		}
+		cmsg, rerr := zaplib.Parse(chunkBytes)
+		if rerr != nil {
+			t.Fatalf("parse StreamFrame: %v", rerr)
+		}
+		sf, rerr := readNativeStreamFrame(cmsg)
+		if rerr != nil {
+			t.Fatalf("readNativeStreamFrame: %v", rerr)
+		}
+		if len(sf.Data) > 0 {
+			body.Write(sf.Data)
+		}
+		if sf.Flags&streamFlagEnd != 0 {
 			break
 		}
-		if rerr != nil {
-			t.Fatalf("Recv chunk: %v", rerr)
-		}
-		body.Write(chunk)
 	}
 	got := body.String()
 	if !strings.Contains(got, "chunk1") || !strings.Contains(got, "[DONE]") || !strings.Contains(got, "[redacted]") {
