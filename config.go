@@ -56,9 +56,10 @@ type Config struct {
 	// accepts a token minted for a different app.
 	Audience string
 
-	// KMS is the credential store endpoint, e.g. "zap://cloud.zt:9653"
-	// (Pure Native Binary PQ ZAP when paired with -iam + -client-id) or
-	// "zap://kms.hanzo.ai:9999" (standalone mnemonic ZAP when -iam and
+	// KMS is the credential store endpoint, e.g. "zap://cloud.zt" (defaults to
+	// canonical Pure-PQ ZAP port 9999; explicit :port such as
+	// "zap://cloud.zt:9653" is preserved) when paired with -iam + -client-id,
+	// or "zap://kms.hanzo.ai:9999" (standalone mnemonic ZAP when -iam and
 	// -client-id are empty).
 	KMS string
 
@@ -84,7 +85,8 @@ type Config struct {
 	Recipient string
 
 	// IAM is the identity server the HTTP and Pure Native Binary PQ ZAP
-	// transports exchange client credentials at (e.g. "zap://cloud.zt:9653").
+	// transports exchange client credentials at (e.g. "zap://cloud.zt", which
+	// defaults to canonical port 9999; explicit :port is preserved).
 	// Required when KMS uses IAM/Cloud KMS auth (http(s)://, zap+pq://, or
 	// zap:// with -client-id); unused when KMS is a standalone mnemonic-signed
 	// zap:// or zap+mdns:// store.
@@ -187,14 +189,14 @@ func (c *Config) Flags(fs *flag.FlagSet) {
 	fs.StringVar(&c.TLSKey, "tls-key", env("EGRESS_TLS_KEY", env("HANZO_ZAP_TLS_KEY", "")), "ML-DSA TLS server private key PEM")
 	fs.StringVar(&c.TLSCA, "tls-ca", env("EGRESS_TLS_CA", env("HANZO_ZAP_TLS_CA", "")), "optional ML-DSA client CA bundle PEM for mTLS")
 	fs.StringVar(&c.Issuer, "issuer", env("EGRESS_ISSUER", "https://hanzo.id"), "IAM issuer tokens must name")
-	fs.StringVar(&c.JWKS, "jwks", env("EGRESS_JWKS", ""), "issuer JWKS document URL (zap:// or https://)")
+	fs.StringVar(&c.JWKS, "jwks", env("EGRESS_JWKS", ""), "issuer JWKS document URL (zap://cloud.zt/... or https://)")
 	fs.StringVar(&c.Audience, "audience", env("EGRESS_AUDIENCE", ""), "audience a token must carry")
-	fs.StringVar(&c.KMS, "kms", env("EGRESS_KMS", ""), "KMS endpoint, zap://host:port")
+	fs.StringVar(&c.KMS, "kms", env("EGRESS_KMS", ""), "KMS endpoint, zap://cloud.zt (defaults to :9999) or zap://host:port")
 	fs.StringVar(&c.KMSOrg, "kms-org", env("EGRESS_KMS_ORG", "hanzo"), "KMS tenant holding the custody tree")
 	fs.StringVar(&c.KMSEnv, "kms-env", env("EGRESS_KMS_ENV", "prod"), "KMS environment slug")
 	fs.StringVar(&c.KMSPath, "kms-path", env("EGRESS_KMS_PATH", "hanzo/egress"), "this service's identity path")
 	fs.StringVar(&c.Recipient, "recipient", env("EGRESS_RECIPIENT", ""), "this host's public sealing key, age1pq1...")
-	fs.StringVar(&c.IAM, "iam", env("EGRESS_IAM", ""), "IAM endpoint for Pure-PQ ZAP or HTTP transport")
+	fs.StringVar(&c.IAM, "iam", env("EGRESS_IAM", ""), "IAM endpoint for Pure-PQ ZAP (e.g. zap://cloud.zt, defaults to :9999) or HTTP transport")
 	fs.StringVar(&c.ClientID, "client-id", env("EGRESS_CLIENT_ID", ""), "machine identity for Pure-PQ ZAP or HTTP transport")
 	fs.StringVar(&c.Postgres, "postgres", env("EGRESS_POSTGRES", ""), "address to broker postgres sessions on, /path/.s.PGSQL.5432 or host:port")
 	fs.IntVar(&c.RPM, "rpm", envInt("EGRESS_RPM", 600), "calls per minute per principal")

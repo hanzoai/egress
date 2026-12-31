@@ -36,7 +36,7 @@ const (
 	schemeZAPPQ           = "zap+pq"
 	schemeZAPNativePQ     = "zap+native+pq"
 	schemeZAPPurePQ       = "zap+purepq"
-	defaultZAPPQPort      = "9653"
+	defaultZAPPQPort      = "9999"
 	maxIdleZAPPQPerHost   = 8
 	defaultZAPPQDialTime  = 5 * time.Second
 	defaultZAPPQIORequest = 15 * time.Second
@@ -517,6 +517,24 @@ func (t *purePQZAPTransport) shouldUseZAP(u *url.URL) bool {
 	return false
 }
 
+// resolveZAPPQAddr resolves the host:port dial target for a Pure Native Binary
+// PQ ZAP URL. Port-less hosts default to canonical port 9999 (defaultZAPPQPort);
+// explicit :port values (such as :9653 during cutover) are preserved verbatim.
+func resolveZAPPQAddr(u *url.URL) (string, error) {
+	if u == nil {
+		return "", errors.New("egress: zap+pq request missing url")
+	}
+	host := u.Hostname()
+	if host == "" {
+		return "", errors.New("egress: zap+pq request missing host")
+	}
+	port := u.Port()
+	if port == "" {
+		port = defaultZAPPQPort
+	}
+	return net.JoinHostPort(host, port), nil
+}
+
 func (t *purePQZAPTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	if !t.shouldUseZAP(req.URL) {
 		fb := t.fallback
@@ -526,12 +544,9 @@ func (t *purePQZAPTransport) RoundTrip(req *http.Request) (*http.Response, error
 		return fb.RoundTrip(req)
 	}
 
-	addr := req.URL.Host
-	if addr == "" {
-		return nil, errors.New("egress: zap+pq request missing host")
-	}
-	if _, _, err := net.SplitHostPort(addr); err != nil {
-		addr = net.JoinHostPort(addr, defaultZAPPQPort)
+	addr, err := resolveZAPPQAddr(req.URL)
+	if err != nil {
+		return nil, err
 	}
 	serverName := req.URL.Hostname()
 
@@ -1008,7 +1023,10 @@ func isStaleZAPConnErr(err error) bool {
 // rewriteZAPPQToHTTP replaces a zap://, zap+pq://, zap+native+pq://, or
 // zap+purepq:// scheme with http:// and records the target host in zapHosts so
 // purePQZAPTransport routes it over Pure Native Binary PQ ZAP even through SDKs
-// (such as kmsclient) that require an http(s):// scheme.
+// (such as kmsclient) that require an http(s):// scheme. Port-less endpoints
+// default to canonical port 9999 (defaultZAPPQPort) while preserving explicit
+// :port values verbatim, and register both the original host and resolved
+// host:port keys in zapHosts.
 func rewriteZAPPQToHTTP(raw string, zapHosts map[string]bool) (string, error) {
 	if !isZAPPQURL(raw) {
 		return raw, nil
@@ -1017,7 +1035,17 @@ func rewriteZAPPQToHTTP(raw string, zapHosts map[string]bool) (string, error) {
 	if err != nil || u.Host == "" {
 		return "", fmt.Errorf("egress: invalid zap endpoint %q", raw)
 	}
-	zapHosts[strings.ToLower(u.Host)] = true
+	addr, err := resolveZAPPQAddr(u)
+	if err != nil {
+		return "", fmt.Errorf("egress: invalid zap endpoint %q", raw)
+	}
+	origHost := strings.ToLower(u.Host)
+	resolvedHost := strings.ToLower(addr)
+	if zapHosts != nil {
+		zapHosts[origHost] = true
+		zapHosts[resolvedHost] = true
+	}
 	u.Scheme = "http"
+	u.Host = addr
 	return u.String(), nil
 }

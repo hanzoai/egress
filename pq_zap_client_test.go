@@ -10,6 +10,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -492,5 +493,76 @@ func TestPurePQZAPClient_FailsClosedWithoutCertsAndRejectsP256(t *testing.T) {
 			_ = resp.Body.Close()
 			t.Fatalf("Pure-PQ ZAP client accepted classical P-256 server on %s://; must fail closed", scheme)
 		}
+	}
+}
+
+func TestPortlessZAPDefaultsTo9999AndPreservesExplicitPort(t *testing.T) {
+	if defaultZAPPQPort != "9999" {
+		t.Fatalf("defaultZAPPQPort = %q, want 9999", defaultZAPPQPort)
+	}
+
+	for _, tc := range []struct {
+		raw      string
+		wantAddr string
+	}{
+		{"zap://cloud.zt", "cloud.zt:9999"},
+		{"zap://cloud.zt/v1/iam/.well-known/jwks", "cloud.zt:9999"},
+		{"zap+pq://cloud.zt", "cloud.zt:9999"},
+		{"zap+native+pq://cloud.zt", "cloud.zt:9999"},
+		{"zap+purepq://cloud.zt", "cloud.zt:9999"},
+		{"zap://[::1]", "[::1]:9999"},
+		{"zap://cloud.zt:9653", "cloud.zt:9653"},
+		{"zap://cloud.zt:9653/v1/iam/.well-known/jwks", "cloud.zt:9653"},
+		{"zap+pq://cloud.zt:9653", "cloud.zt:9653"},
+		{"zap://[::1]:9653", "[::1]:9653"},
+	} {
+		if !isZAPPQURL(tc.raw) {
+			t.Errorf("isZAPPQURL(%q) = false, want true", tc.raw)
+		}
+		u, err := url.Parse(tc.raw)
+		if err != nil {
+			t.Fatalf("url.Parse(%q): %v", tc.raw, err)
+		}
+		got, err := resolveZAPPQAddr(u)
+		if err != nil {
+			t.Fatalf("resolveZAPPQAddr(%q): %v", tc.raw, err)
+		}
+		if got != tc.wantAddr {
+			t.Errorf("resolveZAPPQAddr(%q) = %q, want %q", tc.raw, got, tc.wantAddr)
+		}
+	}
+
+	// Port-less zap://cloud.zt rewrites to http://cloud.zt:9999 and registers
+	// both cloud.zt and cloud.zt:9999 in zapHosts so Pure-PQ ZAP intercepts both.
+	portlessHosts := map[string]bool{}
+	gotPortless, err := rewriteZAPPQToHTTP("zap://cloud.zt", portlessHosts)
+	if err != nil {
+		t.Fatalf("rewriteZAPPQToHTTP(zap://cloud.zt): %v", err)
+	}
+	if gotPortless != "http://cloud.zt:9999" {
+		t.Fatalf("rewriteZAPPQToHTTP(zap://cloud.zt) = %q, want http://cloud.zt:9999", gotPortless)
+	}
+	if !portlessHosts["cloud.zt"] || !portlessHosts["cloud.zt:9999"] {
+		t.Fatalf("portless zapHosts = %v, want both cloud.zt and cloud.zt:9999", portlessHosts)
+	}
+	rt := &purePQZAPTransport{zapHosts: portlessHosts}
+	for _, checkURL := range []string{"http://cloud.zt/v1/kms/secrets/a", "http://cloud.zt:9999/v1/kms/secrets/a"} {
+		u, _ := url.Parse(checkURL)
+		if !rt.shouldUseZAP(u) {
+			t.Errorf("shouldUseZAP(%q) = false, want true", checkURL)
+		}
+	}
+
+	// Explicit :9653 is preserved verbatim and does not register :9999 or port-less host.
+	explicitHosts := map[string]bool{}
+	gotExplicit, err := rewriteZAPPQToHTTP("zap://cloud.zt:9653", explicitHosts)
+	if err != nil {
+		t.Fatalf("rewriteZAPPQToHTTP(zap://cloud.zt:9653): %v", err)
+	}
+	if gotExplicit != "http://cloud.zt:9653" {
+		t.Fatalf("rewriteZAPPQToHTTP(zap://cloud.zt:9653) = %q, want http://cloud.zt:9653", gotExplicit)
+	}
+	if !explicitHosts["cloud.zt:9653"] || explicitHosts["cloud.zt"] || explicitHosts["cloud.zt:9999"] {
+		t.Fatalf("explicit zapHosts = %v, want only cloud.zt:9653", explicitHosts)
 	}
 }
