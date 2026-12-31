@@ -53,7 +53,7 @@ func main() {
 	log.Info("serving", "listen", cfg.Listen, "http_listen", cfg.HTTPListen,
 		"pq_tls", cfg.TLSCert != "", "pq_mtls", cfg.TLSCA != "",
 		"jwks_zap_pq", isZAPPQEndpoint(cfg.JWKS),
-		"kms_zap_pq", isZAPPQEndpoint(cfg.KMS),
+		"kms_zap_pq", isZAPPQEndpoint(cfg.KMS) && (strings.TrimSpace(cfg.IAM) != "" || strings.TrimSpace(cfg.ClientID) != ""),
 		"iam_zap_pq", isZAPPQEndpoint(cfg.IAM),
 		"issuer", cfg.Issuer, "kms", cfg.KMS, "kms_env", cfg.KMSEnv,
 		"policy_routes", server.RouteCount(),
@@ -66,7 +66,10 @@ func main() {
 
 func isZAPPQEndpoint(raw string) bool {
 	s := strings.ToLower(strings.TrimSpace(raw))
-	return strings.HasPrefix(s, "zap+pq://") || strings.HasPrefix(s, "zap+native+pq://")
+	return strings.HasPrefix(s, "zap://") ||
+		strings.HasPrefix(s, "zap+pq://") ||
+		strings.HasPrefix(s, "zap+native+pq://") ||
+		strings.HasPrefix(s, "zap+purepq://")
 }
 
 // mint makes the pair this host is known by, and puts each half where it

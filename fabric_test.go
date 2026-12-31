@@ -169,36 +169,39 @@ func TestFabricDial_ZAPPQAndHTTPJWKSZeroDNS(t *testing.T) {
 	})
 	t.Cleanup(restore)
 
-	// 1. zap+pq://cloud.zt:9653 routes via fabric.DialContext("cloud") with zero DNS lookup.
-	cfgZAP := Config{
-		Listen:    ":0",
-		Issuer:    issuer,
-		JWKS:      "zap+pq://cloud.zt:9653/v1/iam/.well-known/jwks",
-		Audience:  audience,
-		KMS:       "zap+pq://cloud.zt:9653",
-		KMSOrg:    "hanzo",
-		KMSPath:   "hanzo/egress",
-		Recipient: aRecipient(),
-		IAM:       "zap+pq://cloud.zt:9653",
-		ClientID:  "hanzo-egress",
-		TLSCert:   pki.certFile,
-		TLSKey:    pki.keyFile,
-		TLSCA:     pki.caFile,
-		RPM:       60,
-		Deadline:  5 * time.Second,
-	}
-	srvZAP, err := New(cfgZAP, newStore(nil), slog.New(slog.DiscardHandler))
-	if err != nil {
-		t.Fatalf("New(zap+pq://cloud.zt): %v", err)
-	}
-	t.Cleanup(func() { _ = srvZAP.Close() })
-
+	// 1. Both plain zap://cloud.zt:9653 and zap+pq://cloud.zt:9653 route via
+	// fabric.DialContext("cloud") with zero DNS lookup over Pure Native Binary PQ ZAP.
 	tok := token(t, key, nil)
-	if p, err := srvZAP.verify.Verify(context.Background(), "Bearer "+tok); err != nil || p.Org == "" {
-		t.Fatalf("Verify over zap+pq://cloud.zt:9653 failed: principal=%+v err=%v", p, err)
+	for _, scheme := range []string{"zap", "zap+pq"} {
+		cfgZAP := Config{
+			Listen:    ":0",
+			Issuer:    issuer,
+			JWKS:      scheme + "://cloud.zt:9653/v1/iam/.well-known/jwks",
+			Audience:  audience,
+			KMS:       scheme + "://cloud.zt:9653",
+			KMSOrg:    "hanzo",
+			KMSPath:   "hanzo/egress",
+			Recipient: aRecipient(),
+			IAM:       scheme + "://cloud.zt:9653",
+			ClientID:  "hanzo-egress",
+			TLSCert:   pki.certFile,
+			TLSKey:    pki.keyFile,
+			TLSCA:     pki.caFile,
+			RPM:       60,
+			Deadline:  5 * time.Second,
+		}
+		srvZAP, err := New(cfgZAP, newStore(nil), slog.New(slog.DiscardHandler))
+		if err != nil {
+			t.Fatalf("New(%s://cloud.zt): %v", scheme, err)
+		}
+		if p, err := srvZAP.verify.Verify(context.Background(), "Bearer "+tok); err != nil || p.Org == "" {
+			_ = srvZAP.Close()
+			t.Fatalf("Verify over %s://cloud.zt:9653 failed: principal=%+v err=%v", scheme, p, err)
+		}
+		_ = srvZAP.Close()
 	}
-	if zapHits.Load() < 1 {
-		t.Fatalf("expected >=1 ZAP hit over fabric, got %d", zapHits.Load())
+	if zapHits.Load() < 2 {
+		t.Fatalf("expected >=2 ZAP hits over fabric (zap:// and zap+pq://), got %d", zapHits.Load())
 	}
 
 	// 2. HTTP JWKS via http://cloud-http.zt and zt://cloud-http routes via fabric.HTTPTransport with zero DNS lookup.

@@ -252,7 +252,7 @@ func (v *Verifier) Close() {
 }
 
 // SetHTTPClient sets the HTTP client used to fetch JWKS documents (including
-// zap+pq:// endpoints backed by Pure-PQ mTLS 1.3 ZAP).
+// zap:// and zap+*pq:// endpoints backed by Pure Native Binary PQ ZAP).
 func (v *Verifier) SetHTTPClient(c *http.Client) {
 	v.httpClient.Store(c)
 }
@@ -382,8 +382,8 @@ func get(ctx context.Context, url string) ([]byte, error) {
 	return getWith(ctx, http.DefaultClient, url)
 }
 
-// getWith reads a document using client (supporting http(s):// and zap+pq://),
-// bounded in both time and size.
+// getWith reads a document using client (supporting http(s)://, zap://, and
+// zap+*pq://), bounded in both time and size.
 func getWith(ctx context.Context, client *http.Client, url string) ([]byte, error) {
 	if client == nil {
 		client = http.DefaultClient

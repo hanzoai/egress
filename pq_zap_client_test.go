@@ -20,6 +20,7 @@ import (
 	"github.com/hanzoai/jwt"
 	"github.com/valyala/fasthttp"
 	"hanzo.ai/kms/sdk/go/kmsclient"
+	kms "lux.network/kms/pkg/store"
 )
 
 func startMockCloudPurePQZAP(t *testing.T, pki testMLDSAPKI, jwks []byte, secretVal string) (addr string, hits *atomic.Int32) {
@@ -250,9 +251,175 @@ func TestPurePQZAPClient_JWKS_KMS_IAM(t *testing.T) {
 	}
 }
 
+func TestPlainZAPSchemeDefaultsToPureNativeBinaryPQZAP(t *testing.T) {
+	for _, tc := range []struct {
+		raw  string
+		want bool
+	}{
+		{"zap://cloud.zt:9653", true},
+		{"ZAP://cloud.zt:9653/v1/iam/.well-known/jwks", true},
+		{"zap+pq://cloud.zt:9653", true},
+		{"zap+native+pq://cloud.zt:9653", true},
+		{"zap+purepq://cloud.zt:9653", true},
+		{"zap+mdns://_kms._tcp", false},
+		{"https://cloud.hanzo.ai", false},
+		{"http://127.0.0.1:9653", false},
+	} {
+		if got := isZAPPQURL(tc.raw); got != tc.want {
+			t.Errorf("isZAPPQURL(%q) = %v, want %v", tc.raw, got, tc.want)
+		}
+	}
+
+	pki := makeTestMLDSAPKI(t)
+	key := issuerKey(t)
+	jwks, err := jwt.BuildJWKS(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	id, recipient, err := kms.Recipient()
+	if err != nil {
+		t.Fatalf("kms.Recipient: %v", err)
+	}
+	sealedRec, err := kms.SealTo(recipient, "orgs/hanzo/cloud/openrouter", "default", sealEnv, []byte("sk-live-pq-zap"))
+	if err != nil {
+		t.Fatalf("kms.SealTo: %v", err)
+	}
+	sealedJSON, err := json.Marshal(sealedRec)
+	if err != nil {
+		t.Fatalf("marshal sealed record: %v", err)
+	}
+
+	addr, hits := startMockCloudPurePQZAP(t, pki, jwks, string(sealedJSON))
+
+	credDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(credDir, "client-secret"), []byte("test-secret\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(credDir, "identity"), []byte(id+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("CREDENTIALS_DIRECTORY", credDir)
+
+	// 1. Vault(cfg) with plain zap:// for EGRESS_KMS and EGRESS_IAM (+ ClientID)
+	// traverses Pure Native Binary PQ ZAP (0x82/0x83, ML-KEM-1024 + ML-DSA-65, NextProtos: nil).
+	cfg := Config{
+		Listen:    ":0",
+		Issuer:    issuer,
+		JWKS:      "zap://" + addr + "/v1/iam/.well-known/jwks",
+		Audience:  audience,
+		KMS:       "zap://" + addr,
+		KMSOrg:    "hanzo",
+		KMSEnv:    "prod",
+		KMSPath:   "hanzo/egress",
+		Recipient: recipient,
+		IAM:       "zap://" + addr,
+		ClientID:  "hanzo-egress",
+		TLSCert:   pki.certFile,
+		TLSKey:    pki.keyFile,
+		TLSCA:     pki.caFile,
+		RPM:       60,
+		Deadline:  5 * time.Second,
+	}
+	vaultStore, closeVault, err := Vault(cfg)
+	if err != nil {
+		t.Fatalf("Vault(zap:// KMS+IAM): %v", err)
+	}
+	defer closeVault()
+
+	gotSecret, err := vaultStore.GetSecret(context.Background(), "orgs/hanzo/cloud/openrouter/default")
+	if err != nil {
+		t.Fatalf("vaultStore.GetSecret over zap://: %v", err)
+	}
+	if string(gotSecret) != "sk-live-pq-zap" {
+		t.Fatalf("GetSecret = %q, want %q", string(gotSecret), "sk-live-pq-zap")
+	}
+
+	// 2. Server.New wires Verifier JWKS fetch over plain zap:// Pure Native Binary PQ ZAP.
+	srv, err := New(cfg, vaultStore, slog.New(slog.DiscardHandler))
+	if err != nil {
+		t.Fatalf("New with zap:// JWKS: %v", err)
+	}
+	defer func() { _ = srv.Close() }()
+
+	tok := token(t, key, nil)
+	p, err := srv.verify.Verify(context.Background(), "Bearer "+tok)
+	if err != nil || p.Org == "" {
+		t.Fatalf("Verify over zap:// JWKS: principal=%+v err=%v", p, err)
+	}
+
+	// 3. Direct unary and streaming round-trips over zap:// and zap+purepq:// verify
+	// ML-KEM-1024 + NextProtos nil + 0x82/0x83/0x84 framing.
+	rt, err := newPurePQZAPTransport(pki.certFile, pki.keyFile, pki.caFile, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rt.CloseIdleConnections()
+	hc := &http.Client{Timeout: 5 * time.Second, Transport: rt}
+
+	for _, scheme := range []string{"zap", "zap+purepq"} {
+		req, err := http.NewRequestWithContext(context.Background(), http.MethodGet, scheme+"://"+addr+"/v1/echo-host", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Host = scheme + ".hanzo.internal"
+		resp, err := hc.Do(req)
+		if err != nil {
+			t.Fatalf("%s:// echo-host: %v", scheme, err)
+		}
+		body, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusOK || string(body) != scheme+".hanzo.internal" {
+			t.Fatalf("%s:// echo-host = %d %q", scheme, resp.StatusCode, string(body))
+		}
+		if resp.Proto != "ZAP/1.0" || resp.TLS == nil || resp.TLS.CurveID != tls.MLKEM1024 || resp.TLS.NegotiatedProtocol != "" {
+			t.Fatalf("%s:// unexpected proto/TLS state: proto=%q tls=%+v", scheme, resp.Proto, resp.TLS)
+		}
+	}
+
+	streamReq, err := http.NewRequestWithContext(context.Background(), http.MethodPost, "zap://"+addr+"/v1/stream", strings.NewReader(`{"stream":true}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	streamReq.Header.Set("Accept", "text/event-stream")
+	streamResp, err := hc.Do(streamReq)
+	if err != nil {
+		t.Fatalf("zap:// stream: %v", err)
+	}
+	streamBody, err := io.ReadAll(streamResp.Body)
+	_ = streamResp.Body.Close()
+	if err != nil || streamResp.StatusCode != http.StatusOK || !strings.Contains(string(streamBody), "data: [DONE]") {
+		t.Fatalf("zap:// stream = %d %q err=%v", streamResp.StatusCode, string(streamBody), err)
+	}
+
+	if hits.Load() < 6 {
+		t.Fatalf("expected >=6 Pure-PQ ZAP hits (IAM + KMS + JWKS + 2x echo + stream), got %d", hits.Load())
+	}
+
+	// 4. Vault auth-mode separation: partial IAM flags refuse rather than falling back to mnemonic;
+	// standalone zap:// with empty IAM and ClientID keeps the mnemonic path.
+	partialNoClientID := cfg
+	partialNoClientID.ClientID = ""
+	if _, _, err := Vault(partialNoClientID); err == nil || !strings.Contains(err.Error(), "-iam and -client-id") {
+		t.Fatalf("Vault with zap:// IAM and empty ClientID = %v, want -iam and -client-id error", err)
+	}
+	partialNoIAM := cfg
+	partialNoIAM.IAM = ""
+	if _, _, err := Vault(partialNoIAM); err == nil || !strings.Contains(err.Error(), "-iam and -client-id") {
+		t.Fatalf("Vault with zap:// KMS + ClientID and empty IAM = %v, want -iam and -client-id error", err)
+	}
+	mnemonicOnly := cfg
+	mnemonicOnly.IAM = ""
+	mnemonicOnly.ClientID = ""
+	if _, _, err := Vault(mnemonicOnly); err == nil || !strings.Contains(err.Error(), "mnemonic") {
+		t.Fatalf("Vault with standalone zap:// (empty IAM & ClientID) = %v, want mnemonic credential error", err)
+	}
+}
+
 func TestPurePQZAPClient_FailsClosedWithoutCertsAndRejectsP256(t *testing.T) {
-	// 1. Missing certs must fail closed for zap+pq:// and zap+native+pq:// JWKS in New() and KMS/IAM in Vault().
-	for _, scheme := range []string{"zap+pq", "zap+native+pq"} {
+	// 1. Missing certs must fail closed for zap://, zap+pq://, zap+native+pq://,
+	// and zap+purepq:// JWKS in New() and KMS/IAM in Vault().
+	for _, scheme := range []string{"zap", "zap+pq", "zap+native+pq", "zap+purepq"} {
 		cfg := Config{
 			Listen:    ":0",
 			Issuer:    issuer,
@@ -291,7 +458,7 @@ func TestPurePQZAPClient_FailsClosedWithoutCertsAndRejectsP256(t *testing.T) {
 		t.Fatal("loadPurePQClientTLSConfig accepted P-256 CA cert; must fail closed")
 	}
 
-	// 3. Client must reject classical ECDSA P-256 server cert.
+	// 3. Client must reject classical ECDSA P-256 server cert for both zap:// and zap+pq://.
 	pair, err := tls.LoadX509KeyPair(p256Cert, p256Key)
 	if err != nil {
 		t.Fatal(err)
@@ -319,9 +486,11 @@ func TestPurePQZAPClient_FailsClosedWithoutCertsAndRejectsP256(t *testing.T) {
 	}
 	defer rt.CloseIdleConnections()
 
-	req, _ := http.NewRequestWithContext(context.Background(), http.MethodGet, "zap+pq://"+rawLn.Addr().String()+"/v1/iam/.well-known/jwks", nil)
-	if resp, err := (&http.Client{Timeout: 3 * time.Second, Transport: rt}).Do(req); err == nil {
-		_ = resp.Body.Close()
-		t.Fatal("Pure-PQ ZAP client accepted classical P-256 server; must fail closed")
+	for _, scheme := range []string{"zap", "zap+pq"} {
+		req, _ := http.NewRequestWithContext(context.Background(), http.MethodGet, scheme+"://"+rawLn.Addr().String()+"/v1/iam/.well-known/jwks", nil)
+		if resp, err := (&http.Client{Timeout: 3 * time.Second, Transport: rt}).Do(req); err == nil {
+			_ = resp.Body.Close()
+			t.Fatalf("Pure-PQ ZAP client accepted classical P-256 server on %s://; must fail closed", scheme)
+		}
 	}
 }

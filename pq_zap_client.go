@@ -32,8 +32,10 @@ import (
 )
 
 const (
+	schemeZAP             = "zap"
 	schemeZAPPQ           = "zap+pq"
 	schemeZAPNativePQ     = "zap+native+pq"
+	schemeZAPPurePQ       = "zap+purepq"
 	defaultZAPPQPort      = "9653"
 	maxIdleZAPPQPerHost   = 8
 	defaultZAPPQDialTime  = 5 * time.Second
@@ -369,11 +371,25 @@ func verifyStrictPQMLDSACert(cert *x509.Certificate, label string) error {
 	return nil
 }
 
+// isZAPPQScheme reports whether scheme names a Pure Native Binary PQ ZAP URL
+// scheme. Plain zap:// defaults unconditionally to Pure Native Binary PQ ZAP;
+// zap+pq://, zap+native+pq://, and zap+purepq:// remain accepted aliases during
+// fleet cutover.
+func isZAPPQScheme(scheme string) bool {
+	return strings.EqualFold(scheme, schemeZAP) ||
+		strings.EqualFold(scheme, schemeZAPPQ) ||
+		strings.EqualFold(scheme, schemeZAPNativePQ) ||
+		strings.EqualFold(scheme, schemeZAPPurePQ)
+}
+
 // isZAPPQURL reports whether raw names a Pure Native Binary PQ ZAP endpoint
-// (zap+pq://host:port[/path] or zap+native+pq://host:port[/path]).
+// (zap://, zap+pq://, zap+native+pq://, or zap+purepq://).
 func isZAPPQURL(raw string) bool {
 	s := strings.ToLower(strings.TrimSpace(raw))
-	return strings.HasPrefix(s, schemeZAPPQ+"://") || strings.HasPrefix(s, schemeZAPNativePQ+"://")
+	return strings.HasPrefix(s, schemeZAP+"://") ||
+		strings.HasPrefix(s, schemeZAPPQ+"://") ||
+		strings.HasPrefix(s, schemeZAPNativePQ+"://") ||
+		strings.HasPrefix(s, schemeZAPPurePQ+"://")
 }
 
 // loadPurePQClientTLSConfig builds a fail-closed Pure-PQ mTLS 1.3 client config:
@@ -384,7 +400,7 @@ func isZAPPQURL(raw string) bool {
 //   - VerifyConnection enforces P-256 ban + transport.VerifyPurePQTLSState on every dial
 func loadPurePQClientTLSConfig(certFile, keyFile, caFile string) (*tls.Config, error) {
 	if certFile == "" || keyFile == "" || caFile == "" {
-		return nil, errors.New("egress: zap+pq:// requires EGRESS_TLS_CERT, EGRESS_TLS_KEY, and EGRESS_TLS_CA")
+		return nil, errors.New("egress: zap:// requires EGRESS_TLS_CERT, EGRESS_TLS_KEY, and EGRESS_TLS_CA")
 	}
 	pair, err := tls.LoadX509KeyPair(certFile, keyFile)
 	if err != nil {
@@ -444,10 +460,10 @@ type nativePQPooledConn struct {
 // PQ ZAP (0x82 OpRequest / 0x83 OpResponse / 0x84 StreamFrame, NextProtos nil)
 // over Strict Pure-PQ mTLS 1.3 (ML-KEM-1024 + FIPS 204 ML-DSA-65/87).
 //
-// Requests targeting zap+pq:// or zap+native+pq:// URLs (or hosts registered in
-// zapHosts for SDKs such as kmsclient that validate an http:// scheme before
-// delegating to HTTPClient) ALWAYS traverse Pure-PQ mTLS 1.3 ZAP — never
-// downgraded to HTTP.
+// Requests targeting zap://, zap+pq://, zap+native+pq://, or zap+purepq:// URLs
+// (or hosts registered in zapHosts for SDKs such as kmsclient that validate an
+// http:// scheme before delegating to HTTPClient) ALWAYS traverse Pure-PQ mTLS
+// 1.3 ZAP — never downgraded to HTTP.
 type purePQZAPTransport struct {
 	baseTLS     *tls.Config
 	dialTimeout time.Duration
@@ -492,7 +508,7 @@ func (t *purePQZAPTransport) shouldUseZAP(u *url.URL) bool {
 	if u == nil {
 		return false
 	}
-	if strings.EqualFold(u.Scheme, schemeZAPPQ) || strings.EqualFold(u.Scheme, schemeZAPNativePQ) {
+	if isZAPPQScheme(u.Scheme) {
 		return true
 	}
 	if len(t.zapHosts) > 0 && t.zapHosts[strings.ToLower(u.Host)] {
@@ -989,17 +1005,17 @@ func isStaleZAPConnErr(err error) bool {
 		strings.Contains(msg, "use of closed network connection")
 }
 
-// rewriteZAPPQToHTTP replaces a zap+pq:// or zap+native+pq:// scheme with
-// http:// and records the target host in zapHosts so purePQZAPTransport routes
-// it over Pure Native Binary PQ ZAP even through SDKs (such as kmsclient) that
-// require an http(s):// scheme.
+// rewriteZAPPQToHTTP replaces a zap://, zap+pq://, zap+native+pq://, or
+// zap+purepq:// scheme with http:// and records the target host in zapHosts so
+// purePQZAPTransport routes it over Pure Native Binary PQ ZAP even through SDKs
+// (such as kmsclient) that require an http(s):// scheme.
 func rewriteZAPPQToHTTP(raw string, zapHosts map[string]bool) (string, error) {
 	if !isZAPPQURL(raw) {
 		return raw, nil
 	}
 	u, err := url.Parse(strings.TrimSpace(raw))
 	if err != nil || u.Host == "" {
-		return "", fmt.Errorf("egress: invalid zap+pq endpoint %q", raw)
+		return "", fmt.Errorf("egress: invalid zap endpoint %q", raw)
 	}
 	zapHosts[strings.ToLower(u.Host)] = true
 	u.Scheme = "http"

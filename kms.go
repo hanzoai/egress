@@ -29,26 +29,32 @@ type vault struct {
 // identity there is no way to prove who is reading, and a store that cannot
 // tell is not one to read from.
 func Vault(cfg Config) (Secrets, func(), error) {
-	// TWO TRANSPORTS, TWO GATES, AND THE ENDPOINT DECIDES WHICH.
+	// TWO AUTH MODES, ONE FAIL-CLOSED BOUNDARY:
 	//
-	// zap:// signs every call with a mnemonic-derived identity and the store
-	// verifies the envelope. http(s):// exchanges a machine identity for a
-	// bearer at IAM. They are not interchangeable and neither is a fallback for
-	// the other: a missing credential fails here rather than quietly trying the
-	// other transport with the wrong one.
+	// 1. Standalone mnemonic ZAP: zap:// or zap+mdns:// with BOTH -iam and
+	//    -client-id empty signs every call with a host-sealed mnemonic identity
+	//    directly via kmsclient's signing ZAP transport.
+	// 2. IAM / Cloud KMS (Pure Native Binary PQ ZAP or HTTP(S)): any http(s)://,
+	//    zap+pq://, zap+native+pq://, zap+purepq:// endpoint — OR a zap://
+	//    endpoint configured with -iam / -client-id — exchanges the host-sealed
+	//    client-secret for a bearer token at IAM. Whenever either KMS or IAM
+	//    uses zap:// (or a zap+*pq:// alias), both traverse Pure Native Binary
+	//    PQ ZAP (0x82/0x83/0x84, ML-KEM-1024 + FIPS 204 ML-DSA-65/87,
+	//    NextProtos: nil) and fail closed without ML-DSA certs or on P-256.
 	//
-	// This process runs off the cluster, where the ZAP port is not carried by
-	// the public edge — so https is the reachable one from here, and zap:// is
-	// for a caller inside.
+	// The two modes are not interchangeable and neither falls back to the other.
 	kmsEnv := strings.TrimSpace(cfg.KMSEnv)
 	if kmsEnv == "" {
 		kmsEnv = "prod"
 	}
-	store := kmsclient.Config{Endpoint: cfg.KMS, Org: cfg.KMSOrg, Env: kmsEnv}
+	kmsEP := strings.TrimSpace(cfg.KMS)
+	iamEP := strings.TrimSpace(cfg.IAM)
+	clientID := strings.TrimSpace(cfg.ClientID)
+	store := kmsclient.Config{Endpoint: kmsEP, Org: cfg.KMSOrg, Env: kmsEnv}
 
 	var identity *kmsclient.Identity
 	var pqZAPRT *purePQZAPTransport
-	if overZAP(cfg.KMS) {
+	if overZAP(kmsEP) && iamEP == "" && clientID == "" {
 		m, err := sealed("mnemonic")
 		if err != nil {
 			return nil, nil, fmt.Errorf("egress: %w", err)
@@ -59,14 +65,13 @@ func Vault(cfg Config) (Secrets, func(), error) {
 		}
 		store.Identity = identity
 	} else {
-		if cfg.IAM == "" || cfg.ClientID == "" {
-			return nil, nil, errors.New("egress: an http or zap+pq store endpoint needs -iam and -client-id")
+		if iamEP == "" || clientID == "" {
+			return nil, nil, errors.New("egress: an http or Pure-PQ zap store endpoint needs -iam and -client-id")
 		}
 		secret, err := sealed("client-secret")
 		if err != nil {
 			return nil, nil, fmt.Errorf("egress: %w", err)
 		}
-		kmsEP, iamEP := cfg.KMS, cfg.IAM
 		if isZAPPQURL(kmsEP) || isZAPPQURL(iamEP) {
 			zapHosts := map[string]bool{}
 			kmsEP, err = rewriteZAPPQToHTTP(kmsEP, zapHosts)
@@ -85,7 +90,7 @@ func Vault(cfg Config) (Secrets, func(), error) {
 		} else {
 			store.HTTPClient = fabric.HTTPClient(15 * time.Second)
 		}
-		store.Endpoint, store.IAMEndpoint, store.ClientID, store.ClientSecret = kmsEP, iamEP, cfg.ClientID, secret
+		store.Endpoint, store.IAMEndpoint, store.ClientID, store.ClientSecret = kmsEP, iamEP, clientID, secret
 	}
 
 	to, err := kmsclient.New(store)
@@ -120,9 +125,11 @@ func Vault(cfg Config) (Secrets, func(), error) {
 	}, nil
 }
 
-// overZAP reports whether the endpoint names the signing transport.
+// overZAP reports whether the endpoint names a standalone mnemonic-signing ZAP
+// transport (zap:// or zap+mdns://). When -iam or -client-id is also set, Vault
+// instead routes zap:// over Pure Native Binary PQ ZAP via purePQZAPTransport.
 func overZAP(endpoint string) bool {
-	e := strings.ToLower(endpoint)
+	e := strings.ToLower(strings.TrimSpace(endpoint))
 	return strings.HasPrefix(e, "zap://") || strings.HasPrefix(e, "zap+mdns://")
 }
 
