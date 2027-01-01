@@ -410,7 +410,7 @@ func TestDirectPurePQZAPStreamSSEAndMuxConnCleanup(t *testing.T) {
 		t.Fatal(err)
 	}
 	s.verify.fetch = func(context.Context) ([]byte, error) { return jwksJSON, nil }
-	s.proxyClient.Transport.(*http.Transport).TLSClientConfig = &tls.Config{InsecureSkipVerify: true} //nolint:gosec
+	trust(s, &tls.Config{InsecureSkipVerify: true}) //nolint:gosec
 	if err := s.SetPolicy(&PolicySet{
 		Routes: []RoutePolicy{
 			{
@@ -567,7 +567,7 @@ func TestConfigurableInflightOverridesDefaultCeiling(t *testing.T) {
 	}
 	defer func() { _ = s.Close() }()
 	s.verify.fetch = func(context.Context) ([]byte, error) { return jwksJSON, nil }
-	s.proxyClient.Transport.(*http.Transport).TLSClientConfig = &tls.Config{InsecureSkipVerify: true} //nolint:gosec
+	trust(s, &tls.Config{InsecureSkipVerify: true}) //nolint:gosec
 	if err := s.SetPolicy(&PolicySet{
 		Routes: []RoutePolicy{
 			{

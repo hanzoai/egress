@@ -63,10 +63,11 @@ func blockRedirects(*http.Request, []*http.Request) error {
 //  1. Verified IAM workload identity (backstop after gate)
 //  2. Raw unnormalized path traversal check + route lookup
 //  3. Declarative claim matcher, HTTP method allowlist, exact path prefix check
-//  4. Circuit breaker & 3-tier concurrency ceiling
+//  4. 3-tier concurrency ceiling, then the circuit, before a key is spent
 //  5. Sealed KMS secret acquisition via TTL cache + round-robin/RPM KeyRing
 //  6. Pinned HTTPS outbound request (caller auth/host stripped; secret injected
-//     only at TLS boundary; CheckRedirect ALWAYS returns ErrUseLastResponse)
+//     only at TLS boundary; CheckRedirect ALWAYS returns ErrUseLastResponse),
+//     admitted by the circuit last
 //  7. Outbound response header & body scrubbing + append-only audit log
 func (s *Server) route(c *zip.Ctx) error {
 	started := time.Now()
@@ -149,11 +150,6 @@ func (s *Server) route(c *zip.Ctx) error {
 		return deny(http.StatusForbidden, targetHost, rawSubpath, err.Error(), nil)
 	}
 
-	breaker := cr.breaker
-	if !breaker.Allow() {
-		return deny(http.StatusServiceUnavailable, targetHost, decodedPath, "upstream circuit open", nil)
-	}
-
 	lease, admitted := s.acquireCallLease(p)
 	if !admitted {
 		return deny(http.StatusTooManyRequests, targetHost, decodedPath, "too many calls in flight", nil)
@@ -164,6 +160,11 @@ func (s *Server) route(c *zip.Ctx) error {
 			lease.release()
 		}
 	}()
+
+	peer := remote{targetHost, routeID}
+	if s.circuits.rests(peer) {
+		return deny(http.StatusServiceUnavailable, targetHost, decodedPath, "upstream circuit open", nil)
+	}
 
 	_, prep, err := cr.ring.AcquirePrepared(c.Context(), cr.Policy.InjectFormat)
 	if err != nil {
@@ -189,7 +190,8 @@ func (s *Server) route(c *zip.Ctx) error {
 		bodyReader = bytes.NewReader(bodyBytes)
 	}
 
-	ctx, cancel := context.WithTimeout(c.Context(), s.cfg.Deadline)
+	caller := callerOf(c)
+	ctx, cancel := context.WithTimeout(caller, s.cfg.Deadline)
 	req, err := http.NewRequestWithContext(ctx, method, targetURL.String(), bodyReader)
 	if err != nil {
 		cancel()
@@ -222,19 +224,20 @@ func (s *Server) route(c *zip.Ctx) error {
 
 	// Always enforce blockRedirects on a shallow client copy so no caller or
 	// transport customization can ever follow a 3xx redirect.
-	client := *s.proxyClient
+	client := *s.client(c.Body())
 	client.CheckRedirect = blockRedirects
 
+	if !s.circuits.admit(peer) {
+		cancel()
+		return deny(http.StatusServiceUnavailable, targetHost, decodedPath, "upstream circuit open", nil)
+	}
 	resp, err := client.Do(req)
+	s.circuits.report(caller, peer, err)
 	if err != nil {
 		cancel()
-		if c.Context().Err() == nil {
-			breaker.Report(err, 0)
-		}
 		cleanErr := scrubber.ScrubString(err.Error(), jn)
 		return deny(http.StatusBadGateway, targetHost, decodedPath, cleanErr, scrubber)
 	}
-	breaker.Report(nil, 0)
 
 	// Copy non-hop-by-hop response headers, scrubbing any reflected secret or
 	// bearer token from EVERY header value (including Location / WWW-Authenticate).

@@ -55,8 +55,8 @@ func TestConfigResponseHeaderTimeoutDefaultsAndCapping(t *testing.T) {
 	if got := s.relayer.Transport.(*http.Transport).ResponseHeaderTimeout; got != DefaultResponseHeaderTimeout {
 		t.Fatalf("relayer ResponseHeaderTimeout = %v, want %v", got, DefaultResponseHeaderTimeout)
 	}
-	if got := s.proxyClient.Transport.(*http.Transport).ResponseHeaderTimeout; got != DefaultResponseHeaderTimeout {
-		t.Fatalf("proxyClient ResponseHeaderTimeout = %v, want %v", got, DefaultResponseHeaderTimeout)
+	if got := s.fetcher.Transport.(*http.Transport).ResponseHeaderTimeout; got != 0 {
+		t.Fatalf("a whole answer has %v to send its headers, want no limit but the deadline", got)
 	}
 
 	// Custom ResponseHeaderTimeout is honored.
@@ -69,9 +69,6 @@ func TestConfigResponseHeaderTimeoutDefaultsAndCapping(t *testing.T) {
 	defer func() { _ = s2.Close() }()
 	if got := s2.relayer.Transport.(*http.Transport).ResponseHeaderTimeout; got != 4*time.Second {
 		t.Fatalf("custom relayer ResponseHeaderTimeout = %v, want 4s", got)
-	}
-	if got := s2.proxyClient.Transport.(*http.Transport).ResponseHeaderTimeout; got != 4*time.Second {
-		t.Fatalf("custom proxyClient ResponseHeaderTimeout = %v, want 4s", got)
 	}
 
 	// When Deadline < DefaultResponseHeaderTimeout, ResponseHeaderTimeout caps at Deadline.
@@ -125,9 +122,8 @@ func TestRelayResponseHeaderTimeoutAbortsHungUpstreamAndAllowsLongStreams(t *tes
 	})
 	s, key := serving(t, st, 100)
 	s.cfg.URLs = map[string]string{"openai": upstream.URL}
-	tr := upstream.Client().Transport.(*http.Transport).Clone()
-	tr.ResponseHeaderTimeout = 100 * time.Millisecond
-	s.relayer = &http.Client{Transport: tr, CheckRedirect: blockRedirects}
+	trust(s, upstream.Client().Transport.(*http.Transport).TLSClientConfig)
+	s.relayer.Transport.(*http.Transport).ResponseHeaderTimeout = 100 * time.Millisecond
 
 	tok := token(t, key, nil)
 
@@ -201,7 +197,7 @@ func TestRelayRespectsCallerCancellationWithoutTrippingBreaker(t *testing.T) {
 	})
 	s, key := serving(t, st, 100)
 	s.cfg.URLs = map[string]string{"openai": upstream.URL}
-	s.relayer = upstream.Client()
+	trust(s, upstream.Client().Transport.(*http.Transport).TLSClientConfig)
 
 	// Wrap relay on a test route where we can inject a caller-cancellable context
 	// before calling s.relay, simulating a caller cancelling mid-flight.
@@ -291,7 +287,7 @@ func TestConcurrentPolicyHotReloadFailClosedRaceFree(t *testing.T) {
 		"services/test/token": secretVal,
 	})
 	s, key := serving(t, st, 10000)
-	s.proxyClient = upstream.Client()
+	trust(s, upstream.Client().Transport.(*http.Transport).TLSClientConfig)
 
 	policyDir := t.TempDir()
 	policyPath := filepath.Join(policyDir, "policy.yaml")

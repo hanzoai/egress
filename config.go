@@ -17,8 +17,8 @@ import (
 	"time"
 )
 
-// DefaultResponseHeaderTimeout bounds how long an outbound upstream has to
-// return HTTP response headers before aborting, while keeping long-running
+// DefaultResponseHeaderTimeout bounds how long an upstream asked for a stream
+// has to return HTTP response headers before aborting, while keeping long-running
 // streaming bodies bounded by Deadline once headers arrive.
 const DefaultResponseHeaderTimeout = 15 * time.Second
 
@@ -128,9 +128,10 @@ type Config struct {
 	Deadline time.Duration
 
 	// ResponseHeaderTimeout bounds how long an upstream has to return HTTP
-	// response headers on /v1/relay and /v1/route/* calls. Zero defaults to
-	// DefaultResponseHeaderTimeout (15s) capped at Deadline; once headers
-	// arrive, streaming bodies continue up to Deadline.
+	// response headers on /v1/relay and /v1/route/* calls that ask for a stream.
+	// Zero defaults to DefaultResponseHeaderTimeout (15s) capped at Deadline;
+	// once headers arrive, streaming bodies continue up to Deadline. A whole
+	// answer sends its headers when it is complete and has until Deadline.
 	ResponseHeaderTimeout time.Duration
 
 	// URLs OVERRIDES where a provider answers. It is empty in the ordinary case:
@@ -204,7 +205,7 @@ func (c *Config) Flags(fs *flag.FlagSet) {
 	fs.IntVar(&c.InflightOrg, "inflight-org", envInt("EGRESS_INFLIGHT_ORG", inflightOrg), "max concurrent in-flight upstream calls per organization")
 	fs.IntVar(&c.InflightWho, "inflight-who", envInt("EGRESS_INFLIGHT_WHO", inflightWho), "max concurrent in-flight upstream calls per principal")
 	fs.DurationVar(&c.Deadline, "deadline", envDuration("EGRESS_DEADLINE", 5*time.Minute), "upstream call deadline")
-	fs.DurationVar(&c.ResponseHeaderTimeout, "response-header-timeout", envDuration("EGRESS_RESPONSE_HEADER_TIMEOUT", DefaultResponseHeaderTimeout), "upstream response header timeout")
+	fs.DurationVar(&c.ResponseHeaderTimeout, "response-header-timeout", envDuration("EGRESS_RESPONSE_HEADER_TIMEOUT", DefaultResponseHeaderTimeout), "how long a stream may take to send its response headers")
 	fs.StringVar(&c.PolicyFile, "policy", env("EGRESS_POLICY_FILE", ""), "optional YAML/JSON declarative route policy file")
 	fs.DurationVar(&c.SecretTTL, "secret-ttl", envDuration("EGRESS_SECRET_TTL", DefaultSecretTTL), "in-memory TTL for sealed KMS secrets on policy routes")
 	fs.StringVar(&c.AuditLog, "audit-log", env("EGRESS_AUDIT_LOG", ""), "optional append-only JSONL audit log file path")

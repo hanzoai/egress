@@ -49,7 +49,7 @@ func TestRelayStreamsNvidiaNIMAndScrubsErrors(t *testing.T) {
 	s, key := serving(t, st, 100)
 	s.log = slog.New(slog.NewJSONHandler(&logs, nil))
 	s.cfg.URLs = map[string]string{"nvidia": upstream.URL}
-	s.relayer = upstream.Client()
+	trust(s, upstream.Client().Transport.(*http.Transport).TLSClientConfig)
 
 	req := httptest.NewRequest(http.MethodPost, "/v1/relay",
 		bytes.NewBufferString(`{"model":"qwen/qwen4-35b-a3b","stream":true,"messages":[{"role":"user","content":"hi"}]}`))
@@ -98,7 +98,7 @@ func TestRelayAnthropicUsesXAPIKeyAndForwardsVersion(t *testing.T) {
 	})
 	s, key := serving(t, st, 100)
 	s.cfg.URLs = map[string]string{"anthropic": upstream.URL}
-	s.relayer = upstream.Client()
+	trust(s, upstream.Client().Transport.(*http.Transport).TLSClientConfig)
 
 	req := httptest.NewRequest(http.MethodPost, "/v1/relay", bytes.NewBufferString(`{"model":"claude-sonnet-4-6"}`))
 	req.Header.Set("Authorization", "Bearer "+token(t, key, nil))
@@ -137,7 +137,7 @@ func TestRelayScrubsUpstreamErrorAndBlocksSSRF(t *testing.T) {
 	})
 	s, key := serving(t, st, 100)
 	s.cfg.URLs = map[string]string{"openai": upstream.URL}
-	s.relayer = upstream.Client()
+	trust(s, upstream.Client().Transport.(*http.Transport).TLSClientConfig)
 
 	tok := token(t, key, nil)
 

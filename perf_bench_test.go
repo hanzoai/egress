@@ -214,7 +214,7 @@ func BenchmarkRouteSSE64_App(b *testing.B) {
 	}
 	defer func() { _ = s.Close() }()
 	s.verify.fetch = func(context.Context) ([]byte, error) { return set, nil }
-	s.proxyClient.Transport.(*http.Transport).TLSClientConfig = &tls.Config{InsecureSkipVerify: true} //nolint:gosec
+	trust(s, &tls.Config{InsecureSkipVerify: true}) //nolint:gosec
 	if err := s.SetPolicy(&PolicySet{
 		Routes: []RoutePolicy{
 			{

@@ -230,10 +230,11 @@ forbids.
 **The gateway's limiter does not exist.** `apps/gateway/edge` measures traffic —
 `Observe` returns counts — and never admits or refuses; the thresholds live in
 its callers. Nothing in the estate exports an `Allow(key)`. So the ceiling here
-is written, small, and keyed on the verified principal. The circuit breaker IS
-imported: `zip/middleware.NewBreaker(...).Allow()/.Report()` is a real reusable
-pair. Importing `hanzoai/cloud` to reach `edge` would have cost 692 modules and
-a hand-ported replace block for a package containing neither thing.
+is written, small, and keyed on the verified principal. So is the circuit
+(`circuit.go`), keyed on the provider and its model: one model that hangs leaves
+the others reachable, and the clock decides when to ask it again. Importing
+`hanzoai/cloud` to reach `edge` would have cost 692 modules and a hand-ported
+replace block for a package containing neither thing.
 
 **Resolution is KMS-first with no second leg.** `ai` falls back to configuration
 when the store is silent, because its keys are still migrating out of env vars.
@@ -300,6 +301,11 @@ the far end of a connection carrying a key — the same choice the certificate
 check exists to take away. Do not reach for `proxy.InitHttpClient` either: it
 reads a SOCKS setting and, when it finds one, builds a transport that verifies
 nothing.
+
+**A whole answer sends its headers when it is complete.** So
+`-response-header-timeout` holds only a request whose body asks for a stream. The
+rest have until the call deadline, and end sooner when their caller closes the
+connection: the ZAP listener watches it while a request is served (`attend`).
 
 **A dialect runs on a goroutine, so it is caught on one.** A vendor client that
 falls over is one refused call. Uncaught it is the whole replica, and every

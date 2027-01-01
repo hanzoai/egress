@@ -34,9 +34,8 @@ type Server struct {
 	audit       *AuditLog
 	limiter     *limiter
 	circuits    circuits
-	fetcher     *http.Client
-	relayer     *http.Client
-	proxyClient *http.Client
+	fetcher     *http.Client // whole answers
+	relayer     *http.Client // streams
 	pqZAPClient *purePQZAPTransport
 	tlsCfg      *tls.Config
 	log         *slog.Logger
@@ -150,7 +149,6 @@ func New(cfg Config, store Secrets, log *slog.Logger) (*Server, error) {
 		secretCache:    secretCache,
 		audit:          auditLog,
 		limiter:        newLimiter(cfg.RPM),
-		circuits:       circuits{by: map[string]*middleware.Breaker{}},
 		pqZAPClient:    pqZAPClient,
 		tlsCfg:         tlsCfg,
 		log:            log,
@@ -208,22 +206,13 @@ func New(cfg Config, store Secrets, log *slog.Logger) (*Server, error) {
 		respHdrTimeout = cfg.Deadline
 	}
 
-	// Streaming AI relay uses ResponseHeaderTimeout rather than a whole-body
-	// client Timeout so dead upstreams release slots promptly without truncating
-	// long SSE streams once response headers arrive.
+	// A stream is held to ResponseHeaderTimeout rather than a whole-body client
+	// Timeout so dead upstreams release slots promptly without truncating long
+	// SSE streams once response headers arrive.
 	streamTr := direct.Clone()
 	streamTr.ResponseHeaderTimeout = respHdrTimeout
 	s.relayer = &http.Client{
 		Transport:     streamTr,
-		CheckRedirect: blockRedirects,
-	}
-
-	// Declarative policy proxy client: Proxy is nil (ignores HTTP_PROXY env),
-	// TLS certificates are verified, and CheckRedirect ALWAYS blocks redirects.
-	proxyTr := direct.Clone()
-	proxyTr.ResponseHeaderTimeout = respHdrTimeout
-	s.proxyClient = &http.Client{
-		Transport:     proxyTr,
 		CheckRedirect: blockRedirects,
 	}
 

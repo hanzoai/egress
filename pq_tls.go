@@ -30,6 +30,7 @@ const (
 	zapTCPBufBytes         = 4 << 20
 	zapDirectStreamKey     = "_egress_zap_stream"
 	zapDirectStreamDoneKey = "_egress_zap_stream_done"
+	zapCallerKey           = "_egress_zap_caller"
 )
 
 func tuneTCPConn(nc net.Conn) {
@@ -307,15 +308,47 @@ func (z *pqZAPServer) handleConn(raw net.Conn) {
 				[]byte("malformed OpRequest: "+err.Error())))
 			continue
 		}
+		caller, settle := attend(tc, br)
 		var writeErr error
-		wbuf, writeErr = z.serveOp(tc, peer, opReq, wbuf)
+		wbuf, writeErr = z.serveOp(caller, tc, peer, opReq, wbuf)
+		settle()
 		if writeErr != nil {
 			return
 		}
 	}
 }
 
-func (z *pqZAPServer) serveOp(w io.Writer, peer net.Conn, opReq nativeOpRequest, wbuf []byte) ([]byte, error) {
+// attend returns a context that ends when the caller closes conn while its
+// request is being served, so a call nobody waits for gives its slot back at
+// once. settle ends the watch and leaves what the caller sent next unread in br.
+func attend(conn net.Conn, br *bufio.Reader) (caller context.Context, settle func()) {
+	caller, leave := context.WithCancel(context.Background())
+	over := make(chan struct{})
+	go func() {
+		defer close(over)
+		if _, err := br.Peek(1); err != nil {
+			leave()
+		}
+	}()
+	return caller, func() {
+		_ = conn.SetReadDeadline(time.Unix(1, 0)) // wakes Peek
+		<-over
+		_ = conn.SetReadDeadline(time.Time{})
+		leave()
+	}
+}
+
+// callerOf ends when the caller leaves, where the listener can tell.
+func callerOf(c *zip.Ctx) context.Context {
+	if fctx := c.Fiber().RequestCtx(); fctx != nil {
+		if caller, ok := fctx.UserValue(zapCallerKey).(context.Context); ok {
+			return caller
+		}
+	}
+	return c.Context()
+}
+
+func (z *pqZAPServer) serveOp(caller context.Context, w io.Writer, peer net.Conn, opReq nativeOpRequest, wbuf []byte) ([]byte, error) {
 	ctx := nativeCtxPool.Get().(*fasthttp.RequestCtx)
 	ctx.Init2(peer, nil, false)
 	ctx.Request.Reset()
@@ -369,6 +402,7 @@ func (z *pqZAPServer) serveOp(w io.Writer, peer net.Conn, opReq nativeOpRequest,
 		streamID: opReq.StreamID,
 	}
 	ctx.SetUserValue(zapDirectStreamKey, direct)
+	ctx.SetUserValue(zapCallerKey, caller)
 
 	func() {
 		defer func() {

@@ -3,6 +3,7 @@ package egress
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/mldsa"
@@ -17,6 +18,7 @@ import (
 	"math/big"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -565,4 +567,120 @@ func TestPQZAPServerNativeBinaryUnaryAndStreaming(t *testing.T) {
 	if errResp.Status != http.StatusBadRequest {
 		t.Fatalf("malformed frame status = %d, want 400", errResp.Status)
 	}
+}
+
+// A caller that hangs up before its answer ends the upstream call, gives its
+// slot back, and has shown nothing about the model.
+func TestACallerWhoLeavesEndsTheUpstreamCall(t *testing.T) {
+	entered, ended := make(chan struct{}), make(chan struct{})
+	vendor := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		if !strings.Contains(string(body), "wait") {
+			_, _ = io.WriteString(w, `{"ok":true}`)
+			return
+		}
+		entered <- struct{}{}
+		<-r.Context().Done()
+		ended <- struct{}{}
+	}))
+	defer vendor.Close()
+
+	pki := makeTestMLDSAPKI(t)
+	tlsCfg, err := loadPQTLSServerConfig(pki.certFile, pki.keyFile, pki.caFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s, key := serving(t, newStore(map[string]string{
+		orgRef(alice, "nvidia", "default"): "nvapi-test",
+	}), 1000)
+	s.cfg.URLs = map[string]string{"nvidia": vendor.URL}
+	trust(s, vendor.Client().Transport.(*http.Transport).TLSClientConfig)
+	s.cfg.Listen = freeTCPAddr(t)
+	s.tlsCfg = tlsCfg
+	go func() { _ = s.Listen() }()
+	t.Cleanup(func() { _ = s.App().Shutdown() })
+	waitFor(t, s.cfg.Listen)
+
+	rt, err := newPurePQZAPTransport(pki.certFile, pki.keyFile, pki.caFile, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rt.CloseIdleConnections()
+	bearer := token(t, key, nil)
+	relay := func(ctx context.Context, prompt string) (*http.Response, error) {
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, "zap://"+s.cfg.Listen+"/v1/relay",
+			strings.NewReader(`{"model":"m","prompt":"`+prompt+`"}`))
+		if err != nil {
+			return nil, err
+		}
+		req.Header.Set("Authorization", "Bearer "+bearer)
+		req.Header.Set(HeaderRelayProvider, "Nvidia")
+		req.Header.Set(HeaderRelayPath, "/v1/chat/completions")
+		return rt.RoundTrip(req)
+	}
+
+	for range trip + 1 {
+		ctx, leave := context.WithCancel(t.Context())
+		left := make(chan error, 1)
+		go func() {
+			_, err := relay(ctx, "wait")
+			left <- err
+		}()
+		<-entered
+		leave()
+		if err := <-left; !errors.Is(err, context.Canceled) {
+			t.Fatalf("the caller that left got %v, want its own cancel", err)
+		}
+		select {
+		case <-ended:
+		case <-time.After(5 * time.Second):
+			t.Fatal("the upstream call went on without its caller")
+		}
+	}
+
+	resp, err := relay(t.Context(), "answer")
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || string(body) != `{"ok":true}` {
+		t.Fatalf("after %d callers left the model answered %d %s, want 200", trip+1, resp.StatusCode, body)
+	}
+	for end := time.Now().Add(5 * time.Second); s.flights.active.Load() != 0; time.Sleep(time.Millisecond) {
+		if time.Now().After(end) {
+			t.Fatalf("%d slots still held", s.flights.active.Load())
+		}
+	}
+}
+
+// What a caller sends while it is served is its next request: no sign that it
+// left, and still there to read.
+func TestAttendKeepsTheNextRequest(t *testing.T) {
+	conn, far := net.Pipe()
+	defer func() { _ = conn.Close() }()
+	br := bufio.NewReader(conn)
+	for _, next := range []string{"one", "two"} {
+		caller, settle := attend(conn, br)
+		if _, err := io.WriteString(far, next); err != nil { // returns once it was read
+			t.Fatal(err)
+		}
+		if err := caller.Err(); err != nil {
+			t.Fatalf("a caller that sent %q counts as gone: %v", next, err)
+		}
+		settle()
+		got := make([]byte, len(next))
+		if _, err := io.ReadFull(br, got); err != nil || string(got) != next {
+			t.Fatalf("read %q, %v; want %q", got, err, next)
+		}
+	}
+
+	caller, settle := attend(conn, br)
+	_ = far.Close()
+	select {
+	case <-caller.Done():
+	case <-time.After(5 * time.Second):
+		t.Fatal("a caller that closed its connection still counts as waiting")
+	}
+	settle()
 }

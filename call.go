@@ -13,7 +13,6 @@ import (
 	"time"
 
 	"hanzo.ai/ai/model"
-	"zap-proto.io/zip/middleware"
 )
 
 // Call is one request to spend a credential upstream.
@@ -189,11 +188,6 @@ func (s *Server) spend(ctx context.Context, p Principal, in *Call, w *frames) (M
 		return Meter{}, fmt.Errorf("egress: label %q is not a name", in.Label)
 	}
 
-	breaker := s.breaker(provider)
-	if !breaker.Allow() {
-		return Meter{}, fmt.Errorf("egress: %s is not answering", in.Provider)
-	}
-
 	release, ok := s.acquireCall(p)
 	if !ok {
 		return Meter{}, errors.New("egress: too many calls in flight")
@@ -233,23 +227,26 @@ func (s *Server) spend(ctx context.Context, p Principal, in *Call, w *frames) (M
 		dialect, err = model.Open(spec)
 	}
 	if err != nil {
-		breaker.Report(err, 0)
 		return Meter{}, scrub(err, key)
 	}
 	if dialect == nil {
-		breaker.Report(nil, 0)
 		return Meter{}, ErrUnknownProvider
 	}
 
+	peer := remote{provider, clip(in.Model)}
+	if !s.circuits.admit(peer) {
+		return Meter{}, fmt.Errorf("egress: %s is not answering", in.Provider)
+	}
+
 	started := time.Now()
-	ctx, cancel := context.WithTimeout(ctx, s.cfg.Deadline)
+	bounded, cancel := context.WithTimeout(ctx, s.cfg.Deadline)
 	defer cancel()
 	held = false
-	result, err := run(ctx, func() (*model.ModelResult, error) {
+	result, err := run(bounded, func() (*model.ModelResult, error) {
 		defer release()
 		return dialect.QueryText(in.Question, w, turns(in.History), in.Prompt, nil, nil, language(in.Lang))
 	})
-	breaker.Report(err, 0)
+	s.circuits.report(ctx, peer, err)
 	if err != nil {
 		// The dialect may still be running: it took no context and cannot be
 		// stopped, only left. Sealing the stream is what keeps its output from
@@ -307,25 +304,6 @@ func run(ctx context.Context, call func() (*model.ModelResult, error)) (*model.M
 	case <-ctx.Done():
 		return nil, ctx.Err()
 	}
-}
-
-// breaker returns the circuit for one provider, opened when that provider
-// starts failing so a vendor outage stops costing every caller a full deadline.
-func (s *Server) breaker(provider string) *middleware.Breaker {
-	s.circuits.mu.Lock()
-	defer s.circuits.mu.Unlock()
-	b, ok := s.circuits.by[provider]
-	if !ok {
-		b = middleware.NewBreaker(middleware.BreakerConfig{})
-		s.circuits.by[provider] = b
-	}
-	return b
-}
-
-// circuits holds one breaker per provider.
-type circuits struct {
-	mu sync.Mutex
-	by map[string]*middleware.Breaker
 }
 
 // turns converts the caller's history into what the dialects read.

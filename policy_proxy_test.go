@@ -132,10 +132,6 @@ func ciToken(t *testing.T, key jwt.Key, overrides map[string]any) string {
 	return signWorkloadJWT(t, key, claims)
 }
 
-func trustProxyTLS(s *Server, cfg *tls.Config) {
-	s.proxyClient.Transport.(*http.Transport).TLSClientConfig = cfg
-}
-
 func parseAuditLines(t *testing.T, raw string) []AuditRecord {
 	t.Helper()
 	var out []AuditRecord
@@ -220,7 +216,7 @@ func TestPolicyProxyInjectsKMSSecretStripsInboundAuthAndScrubsReflection(t *test
 	var auditBuf, slogBuf syncBuf
 	s.log = slog.New(slog.NewJSONHandler(&slogBuf, nil))
 	s.SetAuditWriter(&auditBuf)
-	trustProxyTLS(s, &tls.Config{InsecureSkipVerify: true}) //nolint:gosec // test loopback certs
+	trust(s, &tls.Config{InsecureSkipVerify: true}) //nolint:gosec // test loopback certs
 
 	nimHost := strings.TrimPrefix(upNIM.URL, "https://")
 	stripeHost := strings.TrimPrefix(upStripe.URL, "https://")
@@ -383,7 +379,7 @@ func TestPolicyProxyBlocksTraversalWrongPrefixAndDisallowedMethods(t *testing.T)
 	s, key := serving(t, st, 500)
 	var auditBuf syncBuf
 	s.SetAuditWriter(&auditBuf)
-	trustProxyTLS(s, up.Client().Transport.(*http.Transport).TLSClientConfig)
+	trust(s, up.Client().Transport.(*http.Transport).TLSClientConfig)
 
 	if err := s.SetPolicy(&PolicySet{
 		Routes: []RoutePolicy{
@@ -492,7 +488,7 @@ func TestPolicyProxyBlocksCrossHost3xxRedirectExfiltration(t *testing.T) {
 			s, key := serving(t, st, 100)
 			// Trust BOTH servers' certs so if CheckRedirect were ever bypassed,
 			// the redirect would actually connect to attacker and fail loudly!
-			trustProxyTLS(s, &tls.Config{InsecureSkipVerify: true}) //nolint:gosec // test loopback certs
+			trust(s, &tls.Config{InsecureSkipVerify: true}) //nolint:gosec // test loopback certs
 
 			if err := s.SetPolicy(&PolicySet{
 				Routes: []RoutePolicy{
@@ -591,7 +587,7 @@ func TestPolicyProxyReleaseAPIsAndClaimMismatchEnforcement(t *testing.T) {
 	s, key := serving(t, st, 200)
 	var auditBuf syncBuf
 	s.SetAuditWriter(&auditBuf)
-	trustProxyTLS(s, &tls.Config{InsecureSkipVerify: true}) //nolint:gosec // test loopback certs
+	trust(s, &tls.Config{InsecureSkipVerify: true}) //nolint:gosec // test loopback certs
 
 	releaseMatcher := ClaimMatcher{
 		Orgs:               []string{"hanzo"},
@@ -851,7 +847,7 @@ func TestKeyRingConcurrentRotationAndRPMPacingUnderRace(t *testing.T) {
 	s.flights = newFlights(128, 128, 128)
 	var auditBuf syncBuf
 	s.SetAuditWriter(&auditBuf)
-	trustProxyTLS(s, up.Client().Transport.(*http.Transport).TLSClientConfig)
+	trust(s, up.Client().Transport.(*http.Transport).TLSClientConfig)
 
 	if err := s.SetPolicy(&PolicySet{
 		Routes: []RoutePolicy{
@@ -1024,7 +1020,7 @@ func TestPolicyProxyWithSealedPQAgeKMSEnvelope(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func() { _ = s.Close() }()
-	trustProxyTLS(s, up.Client().Transport.(*http.Transport).TLSClientConfig)
+	trust(s, up.Client().Transport.(*http.Transport).TLSClientConfig)
 
 	tok := workloadToken(t, key, "hanzo", "hanzo-cloud")
 

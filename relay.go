@@ -11,6 +11,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/tidwall/gjson"
 	"zap-proto.io/zip"
 )
 
@@ -56,6 +57,16 @@ var relayCopyBufPool = sync.Pool{
 	},
 }
 
+// client is the one that carries a request with this body. A stream sends its
+// headers at once and a whole answer sends them when it is complete, so only a
+// stream is held to ResponseHeaderTimeout. Deadline bounds both.
+func (s *Server) client(body []byte) *http.Client {
+	if gjson.GetBytes(body, "stream").Bool() {
+		return s.relayer
+	}
+	return s.fetcher
+}
+
 // relay forwards one raw AI HTTP request (OpenAI chat/completions, Anthropic
 // messages, NVIDIA NIM, OpenRouter, embeddings, rerank, etc.) with full SSE
 // streaming and buffered JSON support, attaching the sealed vendor credential
@@ -69,12 +80,13 @@ func (s *Server) relay(c *zip.Ctx) error {
 	rawProvider := strings.TrimSpace(c.Header(HeaderRelayProvider))
 	rawPath := strings.TrimSpace(c.Header(HeaderRelayPath))
 	rawLabel := strings.TrimSpace(c.Header(HeaderRelayLabel))
+	model := clip(gjson.GetBytes(c.Body(), "model").String())
 
 	deny := func(dest string, code error, reason string) error {
 		s.log.Warn("refused",
 			"decision", "deny", "destination", dest, "run", runID,
 			"org", p.Org, "principal", p.redacted(), "kind", p.Kind,
-			"provider", clip(rawProvider), "path", clip(rawPath), "error", reason)
+			"provider", clip(rawProvider), "model", model, "path", clip(rawPath), "error", reason)
 		return code
 	}
 
@@ -103,11 +115,6 @@ func (s *Server) relay(c *zip.Ctx) error {
 		return deny(dest, zip.ErrBadRequest(err.Error()), err.Error())
 	}
 
-	breaker := s.breaker(provider)
-	if !breaker.Allow() {
-		return deny(dest, zip.Errorf(http.StatusServiceUnavailable, "egress: %s is not answering", rawProvider), "circuit open")
-	}
-
 	lease, ok := s.acquireCallLease(p)
 	if !ok {
 		return deny(dest, zip.Errorf(http.StatusTooManyRequests, "egress: too many calls in flight"), "too many calls in flight")
@@ -125,7 +132,8 @@ func (s *Server) relay(c *zip.Ctx) error {
 	}
 
 	bodyCopy := bytes.Clone(c.Body())
-	ctx, cancel := context.WithTimeout(c.Context(), s.cfg.Deadline)
+	caller := callerOf(c)
+	ctx, cancel := context.WithTimeout(caller, s.cfg.Deadline)
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, target, bytes.NewReader(bodyCopy))
 	if err != nil {
 		cancel()
@@ -152,19 +160,19 @@ func (s *Server) relay(c *zip.Ctx) error {
 		req.Header.Set("Authorization", "Bearer "+key)
 	}
 
+	peer := remote{provider, model}
+	if !s.circuits.admit(peer) {
+		cancel()
+		return deny(dest, zip.Errorf(http.StatusServiceUnavailable, "egress: %s is not answering", rawProvider), "circuit open")
+	}
 	started := time.Now()
-	resp, err := s.relayer.Do(req)
+	resp, err := s.client(bodyCopy).Do(req)
+	s.circuits.report(caller, peer, err)
 	if err != nil {
 		cancel()
-		// Only penalize the upstream circuit breaker on genuine upstream
-		// failures; caller cancellation must not trip the breaker for others.
-		if c.Context().Err() == nil {
-			breaker.Report(err, 0)
-		}
 		clean := scrub(err, key)
 		return deny(dest, zip.Errorf(http.StatusBadGateway, "%s", clean.Error()), clean.Error())
 	}
-	breaker.Report(nil, 0)
 
 	ct := resp.Header.Get("Content-Type")
 	if ct == "" {
@@ -182,7 +190,7 @@ func (s *Server) relay(c *zip.Ctx) error {
 		s.log.Info("spend",
 			"decision", "allow", "destination", dest, "run", runID,
 			"org", p.Org, "principal", p.redacted(), "kind", p.Kind,
-			"provider", rawProvider, "scope", scope, "path", clip(rawPath),
+			"provider", rawProvider, "model", model, "scope", scope, "path", clip(rawPath),
 			"status", resp.StatusCode, "millis", millis)
 		c.SetHeader("Content-Type", ct)
 		c.Status(resp.StatusCode)
@@ -233,7 +241,7 @@ func (s *Server) relay(c *zip.Ctx) error {
 			s.log.Info("spend",
 				"decision", "allow", "destination", dest, "run", runID,
 				"org", p.Org, "principal", p.redacted(), "kind", p.Kind,
-				"provider", rawProvider, "scope", scope, "path", clip(rawPath),
+				"provider", rawProvider, "model", model, "scope", scope, "path", clip(rawPath),
 				"status", statusCode, "bytes", total, "millis", time.Since(started).Milliseconds())
 			return nil
 		}
@@ -267,7 +275,7 @@ func (s *Server) relay(c *zip.Ctx) error {
 		s.log.Info("spend",
 			"decision", "allow", "destination", dest, "run", runID,
 			"org", p.Org, "principal", p.redacted(), "kind", p.Kind,
-			"provider", rawProvider, "scope", scope, "path", clip(rawPath),
+			"provider", rawProvider, "model", model, "scope", scope, "path", clip(rawPath),
 			"status", statusCode, "bytes", total, "millis", time.Since(started).Milliseconds())
 	})
 }

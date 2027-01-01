@@ -116,12 +116,6 @@ func (s *Server) fetch(ctx context.Context, in *spend.Fetch) (*spend.Fetched, er
 		return deny(dest, zip.ErrBadRequest(err.Error()), err.Error())
 	}
 
-	breaker := s.breaker(provider)
-	if !breaker.Allow() {
-		err := fmt.Errorf("egress: %s is not answering", in.Provider)
-		return deny(dest, err, err.Error())
-	}
-
 	release, ok := s.acquireCall(p)
 	if !ok {
 		err := zip.Errorf(http.StatusTooManyRequests, "egress: too many calls in flight")
@@ -134,9 +128,15 @@ func (s *Server) fetch(ctx context.Context, in *spend.Fetch) (*spend.Fetched, er
 		return deny(dest, err, err.Error())
 	}
 
+	peer := remote{host: provider}
+	if !s.circuits.admit(peer) {
+		err := fmt.Errorf("egress: %s is not answering", in.Provider)
+		return deny(dest, err, err.Error())
+	}
+
 	started := time.Now()
 	out, err := s.send(ctx, method, target, key, in.Body)
-	breaker.Report(err, 0)
+	s.circuits.report(ctx, peer, err)
 	if err != nil {
 		clean := scrub(err, key)
 		return deny(dest, clean, clean.Error())

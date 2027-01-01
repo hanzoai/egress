@@ -32,6 +32,7 @@ func upstream(t *testing.T, s *Server, provider string, h http.HandlerFunc) *htt
 
 func trust(s *Server, cfg *tls.Config) {
 	s.fetcher.Transport.(*http.Transport).TLSClientConfig = cfg
+	s.relayer.Transport.(*http.Transport).TLSClientConfig = cfg
 }
 
 // fetched is one cloud call through the real router.
