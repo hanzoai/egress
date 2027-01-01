@@ -664,7 +664,7 @@ reduction. Not "unstealable".
 | 20 | Post-rotation, replay the old credential against the vendor | rejected — confirms the old value is dead |
 | 21 | Rate limit exceeded for one principal | refused; upstream not called |
 | 22 | One model of a vendor failing repeatedly | its circuit opens; calls refused fast rather than each costing a deadline; one call per pause asks again, whether or not the last one was waited for; the vendor's other models are still called |
-| 23 | Caller hangs up before or during the answer | upstream call stops and its slot is free; the model is not blamed; no goroutine left writing |
+| 23 | Caller of a relay or a policy route hangs up before or during the answer | upstream call stops and its slot is free; the model is not blamed; no goroutine left writing |
 | 24 | Whole answer that takes longer than a stream may take to start | served, up to the deadline |
 | 25 | Call exceeding the deadline | refusal frame arrives; abandoned dialect output does not interleave |
 | 26 | Store read as an application identity | denied |
