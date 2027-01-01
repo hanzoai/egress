@@ -82,9 +82,9 @@ person. §8.
 credential, `ModelProvider.QueryText` makes the call and streams into an
 `io.Writer`. A second implementation would drift silently: a changed streaming
 shape or a moved usage field works in one copy and not the other, and a customer
-finds out before we do. The circuit breaker is imported from `zip/middleware`.
-The per-principal rate limiter is written here, small, because nothing in the
-estate exports an `Allow(key)` — see §9.
+finds out before we do. The circuit, keyed on the provider and its model,
+and the per-principal rate limiter are written here, small, because nothing in
+the estate exports an `Allow(key)` — see §9.
 
 **Not imported:** Vault, Conjur, cloud secret managers, Envoy, nginx, a service
 mesh. KMS is ours and adding a second secrets plane would give two answers to one
@@ -316,8 +316,9 @@ does.
 **Checked.** The token is ours, minted for this audience, unexpired. The
 credential resolved is inside the caller's own org — cross-tenant spend is
 structurally impossible, not merely forbidden. Calls per principal per minute are
-capped. A provider with no dialect is refused. A vendor that starts failing gets
-its circuit opened, so an outage stops costing every caller a full deadline.
+capped. A provider with no dialect is refused. A model that stops answering gets
+its circuit opened, so an outage stops costing every caller a full deadline; the
+provider's other models stay reachable.
 
 **Not checked.** Whether this principal is *entitled* to spend the org's shared
 credential. Any principal holding an egress-audience token for an org can spend
@@ -662,7 +663,7 @@ reduction. Not "unstealable".
 | 19 | Rotation: new value written to the store, nothing else changed | spent on the next call; no restart; no failed call |
 | 20 | Post-rotation, replay the old credential against the vendor | rejected — confirms the old value is dead |
 | 21 | Rate limit exceeded for one principal | refused; upstream not called |
-| 22 | Vendor failing repeatedly | circuit opens; calls refused fast rather than each costing a deadline |
+| 22 | One model of a vendor failing repeatedly | its circuit opens; calls refused fast rather than each costing a deadline; one call per pause asks again, whether or not the last one was waited for; the vendor's other models are still called |
 | 23 | Caller hangs up mid-stream | upstream call stops; no goroutine left writing |
 | 24 | Call exceeding the deadline | refusal frame arrives; abandoned dialect output does not interleave |
 | 25 | Store read as an application identity | denied |

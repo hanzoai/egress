@@ -11,6 +11,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/tidwall/gjson"
 	"zap-proto.io/zip"
 )
 
@@ -69,12 +70,13 @@ func (s *Server) relay(c *zip.Ctx) error {
 	rawProvider := strings.TrimSpace(c.Header(HeaderRelayProvider))
 	rawPath := strings.TrimSpace(c.Header(HeaderRelayPath))
 	rawLabel := strings.TrimSpace(c.Header(HeaderRelayLabel))
+	model := clip(gjson.GetBytes(c.Body(), "model").String())
 
 	deny := func(dest string, code error, reason string) error {
 		s.log.Warn("refused",
 			"decision", "deny", "destination", dest, "run", runID,
 			"org", p.Org, "principal", p.redacted(), "kind", p.Kind,
-			"provider", clip(rawProvider), "path", clip(rawPath), "error", reason)
+			"provider", clip(rawProvider), "model", model, "path", clip(rawPath), "error", reason)
 		return code
 	}
 
@@ -103,8 +105,8 @@ func (s *Server) relay(c *zip.Ctx) error {
 		return deny(dest, zip.ErrBadRequest(err.Error()), err.Error())
 	}
 
-	breaker := s.breaker(provider)
-	if !breaker.Allow() {
+	peer := remote{provider, model}
+	if !s.circuits.admit(peer) {
 		return deny(dest, zip.Errorf(http.StatusServiceUnavailable, "egress: %s is not answering", rawProvider), "circuit open")
 	}
 
@@ -154,17 +156,12 @@ func (s *Server) relay(c *zip.Ctx) error {
 
 	started := time.Now()
 	resp, err := s.relayer.Do(req)
+	s.circuits.report(c.Context(), peer, err)
 	if err != nil {
 		cancel()
-		// Only penalize the upstream circuit breaker on genuine upstream
-		// failures; caller cancellation must not trip the breaker for others.
-		if c.Context().Err() == nil {
-			breaker.Report(err, 0)
-		}
 		clean := scrub(err, key)
 		return deny(dest, zip.Errorf(http.StatusBadGateway, "%s", clean.Error()), clean.Error())
 	}
-	breaker.Report(nil, 0)
 
 	ct := resp.Header.Get("Content-Type")
 	if ct == "" {
@@ -182,7 +179,7 @@ func (s *Server) relay(c *zip.Ctx) error {
 		s.log.Info("spend",
 			"decision", "allow", "destination", dest, "run", runID,
 			"org", p.Org, "principal", p.redacted(), "kind", p.Kind,
-			"provider", rawProvider, "scope", scope, "path", clip(rawPath),
+			"provider", rawProvider, "model", model, "scope", scope, "path", clip(rawPath),
 			"status", resp.StatusCode, "millis", millis)
 		c.SetHeader("Content-Type", ct)
 		c.Status(resp.StatusCode)
@@ -233,7 +230,7 @@ func (s *Server) relay(c *zip.Ctx) error {
 			s.log.Info("spend",
 				"decision", "allow", "destination", dest, "run", runID,
 				"org", p.Org, "principal", p.redacted(), "kind", p.Kind,
-				"provider", rawProvider, "scope", scope, "path", clip(rawPath),
+				"provider", rawProvider, "model", model, "scope", scope, "path", clip(rawPath),
 				"status", statusCode, "bytes", total, "millis", time.Since(started).Milliseconds())
 			return nil
 		}
@@ -267,7 +264,7 @@ func (s *Server) relay(c *zip.Ctx) error {
 		s.log.Info("spend",
 			"decision", "allow", "destination", dest, "run", runID,
 			"org", p.Org, "principal", p.redacted(), "kind", p.Kind,
-			"provider", rawProvider, "scope", scope, "path", clip(rawPath),
+			"provider", rawProvider, "model", model, "scope", scope, "path", clip(rawPath),
 			"status", statusCode, "bytes", total, "millis", time.Since(started).Milliseconds())
 	})
 }

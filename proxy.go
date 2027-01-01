@@ -149,8 +149,8 @@ func (s *Server) route(c *zip.Ctx) error {
 		return deny(http.StatusForbidden, targetHost, rawSubpath, err.Error(), nil)
 	}
 
-	breaker := cr.breaker
-	if !breaker.Allow() {
+	peer := remote{provider: targetHost}
+	if !s.circuits.admit(peer) {
 		return deny(http.StatusServiceUnavailable, targetHost, decodedPath, "upstream circuit open", nil)
 	}
 
@@ -226,15 +226,12 @@ func (s *Server) route(c *zip.Ctx) error {
 	client.CheckRedirect = blockRedirects
 
 	resp, err := client.Do(req)
+	s.circuits.report(c.Context(), peer, err)
 	if err != nil {
 		cancel()
-		if c.Context().Err() == nil {
-			breaker.Report(err, 0)
-		}
 		cleanErr := scrubber.ScrubString(err.Error(), jn)
 		return deny(http.StatusBadGateway, targetHost, decodedPath, cleanErr, scrubber)
 	}
-	breaker.Report(nil, 0)
 
 	// Copy non-hop-by-hop response headers, scrubbing any reflected secret or
 	// bearer token from EVERY header value (including Location / WWW-Authenticate).

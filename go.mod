@@ -8,6 +8,7 @@ require (
 	github.com/hanzoai/egress/spend v0.1.0
 	github.com/hanzoai/jwt v1.0.1
 	github.com/jackc/pgx/v5 v5.11.0
+	github.com/tidwall/gjson v1.18.0
 	github.com/valyala/fasthttp v1.72.0
 	go.yaml.in/yaml/v3 v3.0.5
 	golang.org/x/sys v0.47.0
@@ -169,7 +170,6 @@ require (
 	github.com/skeema/knownhosts v1.3.1 // indirect
 	github.com/speps/go-hashids v2.0.0+incompatible // indirect
 	github.com/supranational/blst v0.3.16 // indirect
-	github.com/tidwall/gjson v1.18.0 // indirect
 	github.com/tidwall/match v1.2.0 // indirect
 	github.com/tidwall/pretty v1.2.1 // indirect
 	github.com/tidwall/sjson v1.2.5 // indirect

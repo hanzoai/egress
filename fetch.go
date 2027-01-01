@@ -116,8 +116,8 @@ func (s *Server) fetch(ctx context.Context, in *spend.Fetch) (*spend.Fetched, er
 		return deny(dest, zip.ErrBadRequest(err.Error()), err.Error())
 	}
 
-	breaker := s.breaker(provider)
-	if !breaker.Allow() {
+	peer := remote{provider: provider}
+	if !s.circuits.admit(peer) {
 		err := fmt.Errorf("egress: %s is not answering", in.Provider)
 		return deny(dest, err, err.Error())
 	}
@@ -136,7 +136,7 @@ func (s *Server) fetch(ctx context.Context, in *spend.Fetch) (*spend.Fetched, er
 
 	started := time.Now()
 	out, err := s.send(ctx, method, target, key, in.Body)
-	breaker.Report(err, 0)
+	s.circuits.report(ctx, peer, err)
 	if err != nil {
 		clean := scrub(err, key)
 		return deny(dest, clean, clean.Error())

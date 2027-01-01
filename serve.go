@@ -150,7 +150,6 @@ func New(cfg Config, store Secrets, log *slog.Logger) (*Server, error) {
 		secretCache:    secretCache,
 		audit:          auditLog,
 		limiter:        newLimiter(cfg.RPM),
-		circuits:       circuits{by: map[string]*middleware.Breaker{}},
 		pqZAPClient:    pqZAPClient,
 		tlsCfg:         tlsCfg,
 		log:            log,

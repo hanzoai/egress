@@ -230,10 +230,11 @@ forbids.
 **The gateway's limiter does not exist.** `apps/gateway/edge` measures traffic —
 `Observe` returns counts — and never admits or refuses; the thresholds live in
 its callers. Nothing in the estate exports an `Allow(key)`. So the ceiling here
-is written, small, and keyed on the verified principal. The circuit breaker IS
-imported: `zip/middleware.NewBreaker(...).Allow()/.Report()` is a real reusable
-pair. Importing `hanzoai/cloud` to reach `edge` would have cost 692 modules and
-a hand-ported replace block for a package containing neither thing.
+is written, small, and keyed on the verified principal. So is the circuit
+(`circuit.go`), keyed on the provider and its model: one model that hangs leaves
+the others reachable, and the clock decides when to ask it again. Importing
+`hanzoai/cloud` to reach `edge` would have cost 692 modules and a hand-ported
+replace block for a package containing neither thing.
 
 **Resolution is KMS-first with no second leg.** `ai` falls back to configuration
 when the store is silent, because its keys are still migrating out of env vars.
