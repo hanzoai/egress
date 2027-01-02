@@ -197,9 +197,9 @@ func parsePQCertPool(pemBytes []byte) (*x509.CertPool, error) {
 	return pool, nil
 }
 
-// pqZAPServer serves Pure Native Binary PQ ZAP (0x82 OpRequest / 0x83
-// OpResponse / 0x84 StreamFrame, NextProtos nil) exclusively over Strict
-// Pure-PQ mTLS 1.3 (ML-KEM-1024 + FIPS 204 ML-DSA-65/87).
+// pqZAPServer serves ZAP exclusively over Strict Pure-PQ mTLS 1.3 (ML-KEM-1024
+// + FIPS 204 ML-DSA-65/87). Native frames are 0x82 OpRequest, 0x83 OpResponse
+// and 0x84 StreamFrame; HTTP-framed callers are answered too (zap_http.go).
 type pqZAPServer struct {
 	addr    string
 	tlsCfg  *tls.Config
@@ -227,6 +227,7 @@ func (z *pqZAPServer) serve(ln net.Listener) error {
 		return nil
 	}
 	z.ln = ln
+	z.tlsCfg = zapCallerTLS(z.tlsCfg)
 	if z.conns == nil {
 		z.conns = make(map[net.Conn]struct{})
 	}
@@ -286,6 +287,10 @@ func (z *pqZAPServer) handleConn(raw net.Conn) {
 	}()
 
 	peer := &peerAddrConn{local: tc.LocalAddr(), remote: tc.RemoteAddr()}
+	if st.NegotiatedProtocol == zapStreamALPN {
+		z.serveStreams(tc, peer)
+		return
+	}
 	br := bufio.NewReaderSize(tc, zapConnReadBufSize)
 	var rbuf, wbuf []byte
 
@@ -293,6 +298,19 @@ func (z *pqZAPServer) handleConn(raw net.Conn) {
 		rbuf, err = readNativeZAPFrameInto(br, rbuf, maxNativeZAPFrame)
 		if err != nil {
 			return
+		}
+		if isHTTPFrame(rbuf) {
+			caller, settle := attend(tc, br)
+			err = z.serveHTTPFrame(caller, peer, rbuf, func(msg []byte) error {
+				var werr error
+				wbuf, werr = writeNativeZAPFrame(tc, wbuf, msg)
+				return werr
+			}, true)
+			settle()
+			if err != nil {
+				return
+			}
+			continue
 		}
 		msg, err := zaplib.Parse(rbuf)
 		if err != nil {
@@ -404,16 +422,7 @@ func (z *pqZAPServer) serveOp(caller context.Context, w io.Writer, peer net.Conn
 	ctx.SetUserValue(zapDirectStreamKey, direct)
 	ctx.SetUserValue(zapCallerKey, caller)
 
-	func() {
-		defer func() {
-			if r := recover(); r != nil {
-				ctx.Response.Reset()
-				ctx.Response.SetStatusCode(fasthttp.StatusInternalServerError)
-				log.Printf("egress native-pq-zap: handler panic on %s %s: %v", ctx.Method(), ctx.RequestURI(), r)
-			}
-		}()
-		z.handler(ctx)
-	}()
+	z.handle(ctx)
 
 	if done, _ := ctx.UserValue(zapDirectStreamDoneKey).(bool); done {
 		if direct.headSent && !direct.finished && direct.err == nil {
@@ -448,6 +457,18 @@ func (z *pqZAPServer) serveOp(caller context.Context, w io.Writer, peer net.Conn
 
 	respBytes := buildNativeOpResponse(status, 0, hdrs, ctx.Response.Body())
 	return writeNativeZAPFrame(w, wbuf, respBytes)
+}
+
+// handle runs the handler; a panic answers 500.
+func (z *pqZAPServer) handle(ctx *fasthttp.RequestCtx) {
+	defer func() {
+		if r := recover(); r != nil {
+			ctx.Response.Reset()
+			ctx.Response.SetStatusCode(fasthttp.StatusInternalServerError)
+			log.Printf("egress pq-zap: handler panic on %s %s: %v", ctx.Method(), ctx.RequestURI(), r)
+		}
+	}()
+	z.handler(ctx)
 }
 
 func (z *pqZAPServer) Close() error {
