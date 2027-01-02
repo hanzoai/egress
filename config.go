@@ -57,10 +57,9 @@ type Config struct {
 	Audience string
 
 	// KMS is the credential store endpoint, e.g. "zap://cloud.zt" (defaults to
-	// canonical Pure-PQ ZAP port 9999; explicit :port such as
-	// "zap://cloud.zt:9653" is preserved) when paired with -iam + -client-id,
-	// or "zap://kms.hanzo.ai:9999" (standalone mnemonic ZAP when -iam and
-	// -client-id are empty).
+	// canonical Pure-PQ ZAP port 9999; explicit :port overrides are preserved)
+	// when paired with -iam + -client-id, or "zap://kms.hanzo.ai:9999"
+	// (standalone mnemonic ZAP when -iam and -client-id are empty).
 	KMS string
 
 	// KMSOrg is the KMS tenant the custody tree lives under. It is NOT the
@@ -86,10 +85,10 @@ type Config struct {
 
 	// IAM is the identity server the HTTP and Pure Native Binary PQ ZAP
 	// transports exchange client credentials at (e.g. "zap://cloud.zt", which
-	// defaults to canonical port 9999; explicit :port is preserved).
-	// Required when KMS uses IAM/Cloud KMS auth (http(s)://, zap+pq://, or
-	// zap:// with -client-id); unused when KMS is a standalone mnemonic-signed
-	// zap:// or zap+mdns:// store.
+	// defaults to canonical port 9999; explicit :port overrides are preserved).
+	// Required when KMS uses IAM/Cloud KMS auth (http(s):// or zap:// with
+	// -client-id); unused when KMS is a standalone mnemonic-signed zap:// or
+	// zap+mdns:// store.
 	IAM string
 
 	// ClientID names this service's machine identity for IAM/Cloud KMS auth
@@ -183,7 +182,7 @@ type Config struct {
 // before parsing. Every flag falls back to the environment, which is how a
 // systemd unit supplies configuration without putting it in a command line.
 func (c *Config) Flags(fs *flag.FlagSet) {
-	fs.StringVar(&c.Listen, "listen", env("EGRESS_LISTEN", ":9653"), "inbound ZAP address")
+	fs.StringVar(&c.Listen, "listen", env("EGRESS_LISTEN", ":9999"), "inbound ZAP address")
 	fs.StringVar(&c.HTTPListen, "http-listen", env("EGRESS_HTTP_LISTEN", ""), "optional inbound HTTP/HTTPS address")
 	fs.StringVar(&c.TLSCert, "tls-cert", env("EGRESS_TLS_CERT", env("HANZO_ZAP_TLS_CERT", "")), "ML-DSA TLS server certificate PEM")
 	fs.StringVar(&c.TLSKey, "tls-key", env("EGRESS_TLS_KEY", env("HANZO_ZAP_TLS_KEY", "")), "ML-DSA TLS server private key PEM")
