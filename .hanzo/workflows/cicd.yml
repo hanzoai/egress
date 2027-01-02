@@ -20,4 +20,6 @@ jobs:
       packages: write
       id-token: write
     uses: hanzoai/ci/.github/workflows/build.yml@v2
+    with:
+      advisory-runners: '["linux-arm64"]'
     secrets: inherit
