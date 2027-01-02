@@ -283,7 +283,7 @@ func (s *Server) listenAddrs() ([]string, func()) {
 			if strings.HasPrefix(s.cfg.HTTPListen, "http://") {
 				// Explicit http:// keeps operational /healthz probes and
 				// transitional in-cluster HTTP callers working with zero
-				// downtime while ZAP :9653 enforces Pure-PQ mTLS 1.3.
+				// downtime while ZAP :9999 enforces Pure-PQ mTLS 1.3.
 				addrs = append(addrs, s.cfg.HTTPListen)
 			} else {
 				httpAddr := strings.TrimPrefix(s.cfg.HTTPListen, "https://")

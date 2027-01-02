@@ -30,7 +30,7 @@ import "github.com/hanzoai/egress/spend"
 
 hc := spend.Client(spend.Config{
     Network:  "tcp",                  // or "unix"
-    Address:  "egress.hanzo.ai:9653", // or /run/hanzo/egress.sock
+    Address:  "egress.hanzo.ai:9999", // or /run/hanzo/egress.sock
     Token:    token,                  // see below — an IAM access token
     Provider: "OpenAI",               // which upstream to spend at
     Account:  "",                     // "" = the only account for that provider
@@ -130,7 +130,7 @@ entirely by its unit file. There is no orchestrator to ask.
 
 | flag | env | default | what it decides |
 |---|---|---|---|
-| `-listen` | `EGRESS_LISTEN` | `:9653` | inbound ZAP address. Bind to the interface callers reach, never `0.0.0.0` on a public host. |
+| `-listen` | `EGRESS_LISTEN` | `:9999` | inbound ZAP address. Bind to the interface callers reach, never `0.0.0.0` on a public host. |
 | `-issuer` | `EGRESS_ISSUER` | `https://hanzo.id` | the `iss` every token must name |
 | `-jwks` | `EGRESS_JWKS` | — | where that issuer publishes its keys. Under the IAM prefix, not the host root. |
 | `-audience` | `EGRESS_AUDIENCE` | — | the `aud` a token must carry. **No default on purpose**: a service accepting any audience accepts a token minted for a different app. |

@@ -96,7 +96,7 @@ question.
 
 ### Transport
 
-ZAP, listening on `:9653` by default. Callers reach egress **at its route** over
+ZAP, listening on `:9999` by default. Callers reach egress **at its route** over
 the ZAP transport, which carries a whole request including headers.
 
 Not `zip.Call`: the op-call plane forwards the gateway's `X-*` identity

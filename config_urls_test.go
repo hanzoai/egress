@@ -51,3 +51,12 @@ func TestNoUpstreamsByDefault(t *testing.T) {
 		t.Errorf("URLs = %v, want none — an upstream must be written by an operator", c.URLs)
 	}
 }
+
+func TestDefaultListenPortIs9999(t *testing.T) {
+	t.Setenv("EGRESS_LISTEN", "")
+	var c Config
+	c.Flags(flag.NewFlagSet("t", flag.ContinueOnError))
+	if c.Listen != ":9999" {
+		t.Fatalf("default c.Listen = %q, want :9999", c.Listen)
+	}
+}
